@@ -34,6 +34,7 @@ from core.services import (
     user_authentication,
     wait_for_mutation,
 )
+from core.mutation_log_content import tracking_content
 from core.mutation_log_secrets import contains_secret, scrub_secrets
 from core.tasks import openimis_mutation_async
 from core import prefix_filterset
@@ -413,7 +414,15 @@ class OpenIMISMutation(graphene.relay.ClientIDMutation):
         ):
             raise AuthenticationRequired()
         carries_secret = contains_secret(data)
-        logged_data = scrub_secrets(data) if carries_secret else data
+        queued = core.async_mutations and not carries_secret
+        # A queued mutation is replayed from `json_content` (`core.tasks`), so
+        # its row holds the input until it reaches a terminal state; any other
+        # row holds the tracking subset from the start.
+        logged_data = (
+            data
+            if queued
+            else tracking_content(json.loads(json.dumps(data, cls=OpenIMISJSONEncoder)))
+        )
         logged_details = data.get("client_mutation_details")
         if carries_secret:
             logged_details = scrub_secrets(logged_details)
@@ -502,7 +511,7 @@ class OpenIMISMutation(graphene.relay.ClientIDMutation):
             # What the mutation returned, merged into the log's metadata below.
             # Only the synchronous branch has one: an async mutation runs later.
             messages = None
-            if core.async_mutations and not carries_secret:
+            if queued:
                 logger.debug(
                     "[OpenIMISMutation %s] Sending async mutation", mutation_log.id
                 )
@@ -598,9 +607,7 @@ class OpenIMISMutation(graphene.relay.ClientIDMutation):
 
         metadata = {}
         try:
-            if mutation_log.json_content:
-                metadata = json.loads(mutation_log.json_content)
-            elif data:
+            if data:
                 metadata = json.loads(json.dumps(data, cls=OpenIMISJSONEncoder))
             if isinstance(messages, dict):
                 metadata.update(messages)
@@ -631,16 +638,14 @@ class OpenIMISMutation(graphene.relay.ClientIDMutation):
                                                 break
                                     if metadata.get("uuid"):
                                         break
-                if metadata:
-                    # This rewrite happens after the move to a terminal state, so
-                    # after the secrets have been masked (`_secret_free_fields`).
-                    # `metadata` most often comes from the already masked
-                    # `json_content`, but not always: the `elif data` branch above
-                    # starts again from the raw input, and `messages` is merged
-                    # into it. So mask again at write time, so that this path
-                    # cannot reintroduce what the masking has just removed.
-                    metadata = scrub_secrets(metadata)
-                    mutation_log.json_content = json.dumps(metadata, cls=OpenIMISJSONEncoder)
+                # The log keeps the tracking subset of the metadata, which adds
+                # the uuid of the record the mutation produced. A queued row is
+                # left alone: the worker may not have replayed it yet, and moves
+                # it to the subset itself when it finishes.
+                if metadata and not queued:
+                    mutation_log.json_content = json.dumps(
+                        tracking_content(metadata), cls=OpenIMISJSONEncoder
+                    )
                     MutationLog.objects.filter(id=mutation_log.id).update(json_content=mutation_log.json_content)
         except Exception as exc:
             # Metadata is best-effort: the mutation itself already succeeded or

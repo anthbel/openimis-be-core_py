@@ -98,10 +98,11 @@ class MutationLogSecretsTestCase(openIMISGraphQLTestCase):
         """The secret must reach neither the database nor the message broker.
 
         In async mode the log row *is* the payload `core.tasks` replays, so it
-        could not be written masked. The rule is therefore to run synchronously
-        any mutation whose input carries a secret: the payload then comes from
-        the in-memory `data`, and the row can be written already masked. This
-        test forces async mode to check that the rule does take precedence.
+        holds the input until the mutation has run. The rule is therefore to run
+        synchronously any mutation whose input carries a secret: the payload then
+        comes from the in-memory `data`, and the row is written without the input
+        values. This test forces async mode to check that the rule does take
+        precedence.
         """
         import core as core_module
 
@@ -133,7 +134,7 @@ class MutationLogSecretsTestCase(openIMISGraphQLTestCase):
         )
         # ... and the row never carried the secret
         self.assertNotIn(secret, log.json_content)
-        self.assertEqual(json.loads(log.json_content)["password"], MASK)
+        self.assertNotIn("password", json.loads(log.json_content))
         created = User.objects.filter(username="MLS004").first()
         self.assertIsNotNone(created)
         self.assertTrue(
@@ -183,27 +184,24 @@ class MutationLogSecretsTestCase(openIMISGraphQLTestCase):
             "the password must not be kept in clear text in the log",
         )
         content = json.loads(log.json_content)
-        self.assertEqual(
-            content.get("password"),
-            "********",
-            "the key must stay present, masked, so the log stays readable",
-        )
-        # the rest of the input is kept: the log retains its audit value
-        self.assertEqual(content.get("username"), "MLS001")
-        self.assertEqual(content.get("email"), "mls001@openimis.org")
+        # the log keeps the mutation's identification, not its input values
+        self.assertNotIn("password", content)
+        self.assertNotIn("username", content)
+        self.assertNotIn("email", content)
+        self.assertEqual(content.get("client_mutation_id"), client_mutation_id)
 
 
 class MutationLogAsyncReplayTestCase(openIMISGraphQLTestCase):
-    """Defence in depth: the async replay works, and masks behind itself.
+    """Defence in depth: the async replay works, and clears the row behind itself.
 
-    A mutation carrying a secret now runs synchronously and its row is written
-    already masked - so that path should never see a secret again. This test
+    A mutation carrying a secret runs synchronously and its row is written
+    without the input values - so that path should never see a secret. This test
     covers what could get through all the same: a row written before this fix,
     or a sensitive key `contains_secret` failed to recognise on the way in. It
     checks both halves of the remaining guarantee: `openimis_mutation_async`
     does replay the payload as it stands (otherwise the user would be created
     with the literal password "********"), and the move to a terminal state
-    masks the row afterwards.
+    drops the input from the row afterwards.
     """
 
     admin_username = "AdminMutLogAsync"
@@ -260,7 +258,7 @@ class MutationLogAsyncReplayTestCase(openIMISGraphQLTestCase):
         self.assertFalse(created.check_password(MASK))
 
         self.assertNotIn(secret, log.json_content)
-        self.assertEqual(json.loads(log.json_content).get("password"), MASK)
+        self.assertNotIn("password", json.loads(log.json_content))
 
 
 class ScrubSecretsUnitTestCase(openIMISGraphQLTestCase):

@@ -116,14 +116,20 @@ class MutationLog(UUIDModel, ExtendableModel):
         managed = True
         db_table = "core_Mutation_Log"
 
-    def _secret_free_fields(self):
+    def _terminal_state_fields(self):
+        """Fields rewritten when the mutation leaves RECEIVED.
+
+        `json_content` holds the input only while a worker may still replay
+        it (`core.tasks`); from a terminal state on it keeps the tracking
+        subset (`core.mutation_log_content`).
+        """
+        from core.mutation_log_content import tracking_json
         from core.mutation_log_secrets import scrub_json_text
 
-        fields = {}
-        for name in ("json_content", "client_mutation_details"):
-            scrubbed = scrub_json_text(getattr(self, name, None))
-            if scrubbed is not None:
-                fields[name] = scrubbed
+        fields = {"json_content": tracking_json(self.json_content)}
+        details = scrub_json_text(self.client_mutation_details)
+        if details is not None:
+            fields["client_mutation_details"] = details
         return fields
 
     def mark_as_successful(self):
@@ -135,7 +141,7 @@ class MutationLog(UUIDModel, ExtendableModel):
         affected_rows = (
             MutationLog.objects.filter(id=self.id)
             .filter(status=MutationLog.RECEIVED)
-            .update(status=MutationLog.SUCCESS, **self._secret_free_fields())
+            .update(status=MutationLog.SUCCESS, **self._terminal_state_fields())
         )
         self.refresh_from_db()
         return affected_rows > 0
@@ -146,7 +152,7 @@ class MutationLog(UUIDModel, ExtendableModel):
         This method will force the status to ERROR and set its error accordingly.
         """
         MutationLog.objects.filter(id=self.id).update(
-            status=MutationLog.ERROR, error=error, **self._secret_free_fields()
+            status=MutationLog.ERROR, error=error, **self._terminal_state_fields()
         )
         self.refresh_from_db()
 
