@@ -12,8 +12,10 @@ import json
 import uuid
 from unittest.mock import patch
 
+from django.test import override_settings
+
 import core
-from core.gql_errors import UNAUTHENTICATED
+from core.gql_errors import CSRF_FAILED, UNAUTHENTICATED
 from core.models import MutationLog, Role
 from core.models.openimis_graphql_test_case import openIMISGraphQLTestCase, BaseTestContext
 from core.test_helpers import create_test_interactive_user
@@ -104,3 +106,60 @@ class AuthenticatedMutationStillLogsTest(openIMISGraphQLTestCase):
 
         self.assertNotEqual(401, response.status_code)
         self.assertEqual(before + 1, MutationLog.objects.count())
+
+
+@override_settings(MODE="prod", IS_TESTING=False, USER_AGENT_CSRF_BYPASS=[])
+class CsrfRefusedMutationRunsNothingTest(openIMISGraphQLTestCase):
+    """A client may send a mutation refused for its CSRF token again: nothing of it ran.
+
+    The front end recognises that refusal by the null field and the error on the field itself.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.user = create_test_interactive_user(username="csrfgate")
+
+    def test_refusal_names_the_field_and_writes_nothing(self):
+        name = f"CsrfGate{uuid.uuid4().hex[:8]}"
+        before = MutationLog.objects.count()
+
+        with patch.object(core, "async_mutations", True), patch(
+            "core.schema.openimis_mutation_async"
+        ) as task:
+            response = self.query(
+                CREATE_ROLE,
+                variables=role_variables(name),
+                headers={
+                    "HTTP_AUTHORIZATION": f"Bearer {BaseTestContext(user=self.user).get_jwt()}",
+                    "HTTP_X_CSRFTOKEN": "token-of-an-ended-session",
+                },
+            )
+
+        content = json.loads(response.content)
+        self.assertEqual(200, response.status_code)
+        self.assertEqual({"createRole": None}, content["data"])
+        self.assertEqual([["createRole"]], [error["path"] for error in content["errors"]])
+        self.assertEqual([CSRF_FAILED], [error["extensions"]["code"] for error in content["errors"]])
+        self.assertIn("CSRF token missing or incorrect", content["errors"][0]["message"])
+        self.assertFalse(task.delay.called)
+        self.assertEqual(before, MutationLog.objects.count())
+        self.assertFalse(Role.objects.filter(name=name).exists())
+
+    def test_the_same_mutation_runs_with_the_token_of_a_new_session(self):
+        variables = role_variables()
+        authorization = {"HTTP_AUTHORIZATION": f"Bearer {BaseTestContext(user=self.user).get_jwt()}"}
+        refused = self.query(
+            CREATE_ROLE, variables=variables, headers={**authorization, "HTTP_X_CSRFTOKEN": "token-of-an-ended-session"}
+        )
+
+        issued = self.query("mutation { getCsrfToken { csrfToken } }", headers=authorization)
+        token = json.loads(issued.content)["data"]["getCsrfToken"]["csrfToken"]
+        response = self.query(
+            CREATE_ROLE, variables=variables, headers={**authorization, "HTTP_X_CSRFTOKEN": token}
+        )
+
+        self.assertIn("errors", json.loads(refused.content))
+        self.assertNotIn("errors", json.loads(response.content))
+        logs = MutationLog.objects.filter(client_mutation_id=variables["input"]["clientMutationId"])
+        self.assertEqual(1, logs.count())
