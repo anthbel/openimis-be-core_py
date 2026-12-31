@@ -366,7 +366,6 @@ def reset_user_password(request, username):
 
     token = default_token_generator.make_token(user)
     try:
-        logger.info(f"Send mail to reset password for {user} with token '{token}'")
         params = urlencode({"token": token})
         reset_url = f"{settings.FRONTEND_URL}/set_password?{params}"
         message = loader.render_to_string(
@@ -376,7 +375,6 @@ def reset_user_password(request, username):
                 "user": user,
             },
         )
-        logger.debug("Message sent: %s" % message)
         email_to_send = send_mail(
             subject="[OpenIMIS] Reset Password",
             message=message,
@@ -384,6 +382,8 @@ def reset_user_password(request, username):
             recipient_list=[user.email],
             fail_silently=False,
         )
+        # The log records the user and the sending; the link is in the message only.
+        logger.info("Password reset message sent to user %s", user)
         return email_to_send
     except BadHeaderError:
         return ValueError("Invalid header found.")
