@@ -1,14 +1,20 @@
 import importlib
 import logging
 import datetime
+import re
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
+from django.contrib.auth.tokens import default_token_generator
 from django.test.client import RequestFactory
 from django.apps import apps
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework.exceptions import AuthenticationFailed, ParseError
 
 import core
 from core.models import InteractiveUser, Language, User
+from core.schema import ChangePasswordMutation, SetPasswordMutation
 from core.services import (
     create_or_update_interactive_user,
     create_or_update_core_user,
@@ -28,6 +34,12 @@ from location.models import OfficerVillage
 from location.test_helpers import create_test_village, create_test_health_facility
 logger = logging.getLogger(__file__)
 PASSWORD = "FoBoar72!"
+
+
+def logged_text(logs):
+    """Every record `assertLogs` captured, with its traceback when it carries one."""
+    formatter = logging.Formatter()
+    return "\n".join(formatter.format(record) for record in logs.records)
 
 
 class UserServicesTest(TestCase):
@@ -526,6 +538,69 @@ class UserServicesTest(TestCase):
 
         self.assertTrue(len(mail.outbox) == 1)
         self.assertTrue(mail.outbox[0].subject == "[OpenIMIS] Reset Password")
+
+    def _create_user_with_email(self, username):
+        i_user, _ = create_or_update_interactive_user(
+            user_id=None,
+            data=dict(
+                username=username,
+                last_name="LN",
+                other_names="ON",
+                roles=[create_test_role(name="TestRole1").id],
+                language="fr",
+                email=f"{username}@illuminati.int",
+                password=PASSWORD,
+            ),
+            user_maker=self.user,
+            connected=False,
+        )
+        core_user, _ = create_or_update_core_user(None, username, i_user=i_user)
+        return core_user
+
+    def test_reset_password_log_names_the_user_and_the_sending_only(self):
+        from django.core import mail
+
+        user = self._create_user_with_email("user_rlog")
+
+        with self.assertLogs(level=logging.DEBUG) as logs:
+            reset_user_password(self.factory.get("/"), user.username)
+
+        body = mail.outbox[0].body
+        link = re.search(r"\S+/set_password\?token=\S+", body).group(0)
+        token = parse_qs(urlsplit(link).query)["token"][0]
+        self.assertTrue(default_token_generator.check_token(user, token))
+        written = logged_text(logs)
+        self.assertNotIn(token, written)
+        self.assertNotIn("set_password", written)
+        self.assertIn(f"Password reset message sent to user {user}", written)
+
+    def test_password_mutations_log_neither_password_nor_token(self):
+        user = self._create_user_with_email("user_mlog")
+        request = self.factory.post("/")
+        request.user = user
+        request.axes_ip_address = "127.0.0.1"
+        request.axes_user_agent = "test"
+        request.axes_attempt_time = timezone.now()
+        info = SimpleNamespace(context=request)
+        token = default_token_generator.make_token(user)
+
+        with self.assertLogs(level=logging.DEBUG) as logs:
+            refused_change = ChangePasswordMutation.mutate_and_get_payload(
+                None, info, new_password="Refused72!", old_password="WrongOld72!"
+            )
+            refused_set = SetPasswordMutation.mutate_and_get_payload(
+                None, info, user.username, "wrong-token", "Refused73!"
+            )
+            accepted_set = SetPasswordMutation.mutate_and_get_payload(
+                None, info, user.username, token, "Accepted74!"
+            )
+
+        self.assertFalse(refused_change.success)
+        self.assertFalse(refused_set.success)
+        self.assertTrue(accepted_set.success)
+        written = logged_text(logs)
+        for secret in ("Refused72!", "WrongOld72!", "wrong-token", "Refused73!", token, "Accepted74!"):
+            self.assertNotIn(secret, written)
 
     def test_user_set_password(self):
         roles = [create_test_role(name="TestRole1").id, create_test_role(name="TestRole2").id]
