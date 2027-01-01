@@ -1,6 +1,7 @@
 from django.dispatch import receiver
 import sys
 from django.apps import apps
+from django.contrib.auth.signals import user_logged_in
 from django.db.models.signals import post_save, post_delete
 from contextlib import suppress
 from core.models.user import Officer, Role, RoleRight, UserRole
@@ -34,6 +35,13 @@ def _post_save_rolerights_receiver(sender, instance, **kwargs):
 @receiver([post_save, post_delete], sender=UserRole)
 def _post_save_userrole_receiver(sender, instance, **kwargs):
     invalidate_user_rights(instance.user_id)
+
+
+@receiver(user_logged_in)
+def _drop_page_csrf_token(sender, request, **kwargs):
+    # login() keeps the data of a session that names no user, and with it the CSRF token
+    # of the page opened before.
+    request.session.pop("csrftoken", None)
 
 
 if "claim" in sys.modules:
