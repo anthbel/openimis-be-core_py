@@ -1,3 +1,5 @@
+import re
+
 from django.core.exceptions import FieldDoesNotExist
 from django.db.models import JSONField
 from django.db.models.constants import LOOKUP_SEP
@@ -7,6 +9,8 @@ from core.data_masking.masking_class_registry_point import MaskingClassRegistryP
 from core.data_masking.masking_class_storage import MaskingClassStorage
 
 JSON_EXT = "json_ext"
+# A name of a JSON path that the database reads as a position in a list: 0, -1, +1, 007, 1_0.
+LIST_POSITION = re.compile(r"\s*[+-]?\d+(_\d+)*\s*")
 
 
 def masks_any_field():
@@ -81,7 +85,7 @@ def _describes(model, json_field):
 
 def _resolve(model, names):
     """The path ``names`` read from ``model``: its names, a foreign key under its field name and without the list
-    indexes of a JSON path; the models it crosses, one per name; and the field it reaches, None when a name is no
+    positions of a JSON path; the models it crosses, one per name; and the field it reaches, None when a name is no
     field."""
     path, models, field = list(names), [], None
     for index, name in enumerate(names):
@@ -91,7 +95,8 @@ def _resolve(model, names):
         path[index] = field.name
         models.append(model)
         if isinstance(field, JSONField):
-            return path[:index + 1] + [key for key in path[index + 1:] if not key.isdigit()], models, field
+            keys = [key for key in path[index + 1:] if not LIST_POSITION.fullmatch(key)]
+            return path[:index + 1] + keys, models, field
         if not field.is_relation:
             break
         model = field.related_model

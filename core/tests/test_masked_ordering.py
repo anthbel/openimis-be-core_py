@@ -11,7 +11,7 @@ from django.test.utils import CaptureQueriesContext
 
 from graphene.utils.str_converters import to_snake_case
 
-from core.data_masking import DataMaskAbs, MaskingClassRegistryPoint, may_see_masked_data
+from core.data_masking import DataMaskAbs, MaskingClassRegistryPoint, may_see_masked_data, reads_masked_field
 from core.models import InteractiveUser, MutationLog, Role, RoleRight, User
 from core.models.openimis_graphql_test_case import BaseTestContext, openIMISGraphQLTestCase
 from core.schema import OrderedDjangoFilterConnectionField
@@ -70,6 +70,21 @@ class UnmaskedOrderByTest(MaskFixtures, TestCase):
             with self.subTest(term):
                 self.assertEqual(self.order(HealthFacility, term), ["pk"])
                 self.assertEqual(self.order(Location, f"healthfacility__{term.lstrip('-')}"), ["pk"])
+
+    def test_a_list_position_is_read_as_one_whatever_its_writing(self):
+        for position in ("0", "-1", "+1", "-0", "007", "1_0", "\u0661", "0" * 5000):
+            with self.subTest(position=position[:8]):
+                self.assertEqual(
+                    self.order(HealthFacility, f"jsonExt__owner__{position}__name", f"-jsonExt__{position}"), ["pk"])
+                kept = f"jsonExt__owner__{position}__id"
+                self.assertEqual(self.order(HealthFacility, kept), [kept, "pk"])
+        self.assertTrue(reads_masked_field(HealthFacility, "json_ext__owner__ 1__name"))
+
+    def test_a_key_that_is_no_list_position_stays_a_key(self):
+        for key in ("1a", "-a", "1-0", "--1"):
+            with self.subTest(key=key):
+                kept = f"jsonExt__owner__{key}__name"
+                self.assertEqual(self.order(HealthFacility, kept), [kept, "pk"])
 
     def test_a_term_that_reads_no_mask_orders(self):
         for model, term in ((HealthFacility, "-jsonExt__beds"), (HealthFacility, "jsonExt__owner__id"),
