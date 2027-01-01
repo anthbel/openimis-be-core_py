@@ -14,7 +14,7 @@ from core.models.user import User, InteractiveUser, Officer, UserRole, UserManag
 from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
 )
-from django.contrib.auth import authenticate, login
+from django.contrib.auth import SESSION_KEY, authenticate, login, logout
 from rest_framework.exceptions import AuthenticationFailed, ParseError
 from django.db.models import Q
 
@@ -336,6 +336,10 @@ def user_authentication(request, username, password):
             settings.AUTHENTICATION_BACKENDS[-1],
         )
         login(request, user, backend=backend)
+    elif SESSION_KEY in getattr(request, "session", ()):
+        # An open session names the user of a GraphQL request before the token does. Only
+        # staff users get one here, so this one belongs to another user.
+        logout(request)
     return user
 
 
