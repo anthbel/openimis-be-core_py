@@ -103,10 +103,10 @@ def extract_private_key_from_payload(payload):
     # Get user private key from payload. This covers the refresh token mutation
 
     if "username" in payload:
-        user = InteractiveUser.objects.get(
+        user = InteractiveUser.objects.filter(
             login_name=payload["username"],
             *InteractiveUser.filter_validity()
-        )
+        ).first()
         if user:
             return user.private_key
 
