@@ -472,6 +472,22 @@ To configure data masking:
 * Remember to register data masking class in module - this activity must also be done in apps.py file. 
 * Use dot notation for JSON fields in the anon_fields list.
 
+### Ordering by a Masked Field
+The order of a list tells the values it is ordered by. For a user without the authority to see masked data, `OrderedDjangoFilterConnectionField` (core's ordered lists, and those of every module that uses it) leaves out of `orderBy`:
+* a term that reads a field masked by an enabled registered mask, on the model of the list or through any relation: a column or foreign key, a JSON key, an object holding a masked key, or a path through a relation named in `anon_fields` (`group.code`);
+* a term that reads a JSON field no mask describes, since it may hold a copy of a masked value. The mask of a model describes its `json_ext` when it names the fields it masks, and another JSON field when it names a key of it;
+* a term that is neither a field nor an annotation of the query, and an annotation the list does not describe.
+
+The terms left out are logged at info level, and the primary key orders last. Nothing changes for a user with the authority, nor while no registered mask is enabled.
+
+An annotation that is a plain field of the query is read as that field. A list whose resolver adds another annotation names what it is computed from in a subclass:
+``` python
+class BeneficiaryConnectionField(OrderedDjangoFilterConnectionField):
+    # An empty tuple: computed from no stored field.
+    order_aliases = {"head_name": ("group__head__last_name", "group__head__first_name"), "rank": ()}
+```
+A module that orders a list itself can call `OrderedDjangoFilterConnectionField.unmasked_order_by(info.context, queryset, order_by)`, or `core.data_masking.reads_masked_field(model, lookup)` for one lookup.
+
 ### Granting Authority to See Masked Data
 If someone wants to grant a role the authority to see masked data, follow these steps:
 * Go to the openIMIS application.

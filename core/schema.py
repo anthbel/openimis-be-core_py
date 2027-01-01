@@ -39,7 +39,7 @@ from core.mutation_log_secrets import contains_secret, scrub_secrets
 from core.tasks import openimis_mutation_async
 from core import prefix_filterset
 from core.gql import ScopedQuerysetMixin
-from core.data_masking import anonymize_gql
+from core.data_masking import anonymize_gql, masks_any_field, may_see_masked_data, orders_by_masked_field
 from django import dispatch
 from django.conf import settings
 from django.contrib.auth import logout as django_logout
@@ -692,7 +692,13 @@ class OrderedDjangoFilterConnectionField(DjangoFilterConnectionField):
     mutation_logs = OrderedDjangoFilterConnectionField(MutationLogGQLType,
         orderBy=graphene.List(of_type=graphene.String))
     ```
+
+    For a user without the masked-data right, a term that reads a registered mask is left out of ``orderBy`` and
+    the primary key orders last. ``order_aliases`` maps an annotation the resolver adds to the lookup, or tuple of
+    lookups, it is computed from; a subclass sets it for its annotations.
     """
+
+    order_aliases = {}
 
     @classmethod
     def _filter_order_by(cls, order_by: str) -> str:
@@ -703,7 +709,7 @@ class OrderedDjangoFilterConnectionField(DjangoFilterConnectionField):
 
     @classmethod
     @anonymize_gql()
-    def resolve_connection(cls, connection, args, iterable, max_limit=None, user=None):
+    def resolve_connection(cls, connection, args, iterable, max_limit=None, context=None):
         return super(DjangoFilterConnectionField, cls).resolve_connection(
             connection, args, iterable, max_limit
         )
@@ -765,13 +771,37 @@ class OrderedDjangoFilterConnectionField(DjangoFilterConnectionField):
             connection,
             args,
             max_limit=max_limit,
-            user=info.context.user,
+            context=info.context,
         )
 
         if Promise.is_thenable(iterable):
             return Promise.resolve(iterable).then(on_resolve)
 
         return on_resolve(iterable)
+
+    @classmethod
+    def unmasked_order_by(cls, context, qs, order_by):
+        """``order_by`` less its terms that read a registered mask (``orders_by_masked_field``), which are logged,
+        then the primary key. Unchanged while no mask is enabled and for a user with the masked-data right."""
+        if not order_by or not masks_any_field() or may_see_masked_data(context):
+            return order_by
+        kept, lookups, left_out = [], [], []
+        for term in [order_by] if isinstance(order_by, str) else order_by:
+            lookup = re.sub("^-", "", to_snake_case(cls._filter_order_by(term) or ""))
+            if term != "?" and orders_by_masked_field(qs, lookup, cls.order_aliases):
+                left_out.append(term)
+            else:
+                kept.append(term)
+                lookups.append(lookup)
+        if left_out:
+            logger.info(
+                "orderBy %s of %s left out for a user without the masked-data right",
+                left_out,
+                qs.model.__name__,
+            )
+        if not {"pk", qs.model._meta.pk.name}.intersection(lookups):
+            kept.append("pk")
+        return kept
 
     @classmethod
     def orderBy(cls, qs, args):
@@ -826,7 +856,8 @@ class OrderedDjangoFilterConnectionField(DjangoFilterConnectionField):
         else:
             qs = filter.qs
 
-        return OrderedDjangoFilterConnectionField.orderBy(qs, args)
+        order_by = cls.unmasked_order_by(info.context, qs, args.get("orderBy"))
+        return OrderedDjangoFilterConnectionField.orderBy(qs, {**args, "orderBy": order_by})
 
 
 class MutationLogGQLType(DjangoObjectType):
