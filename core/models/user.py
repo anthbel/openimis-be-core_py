@@ -228,8 +228,8 @@ class TechnicalUser(StoredPasswordMixin, DirtyFieldsMixin, AbstractBaseUser):
         raised AttributeError, which the caller turned into a generic
         failure (OP-3194).
         """
-        if self.validity_to is None:
-            now = py_datetime.now()
+        now = py_datetime.now()
+        if self.validity_to is None or self.validity_to > now:
             if self.validity_from is None:
                 self.validity_from = now
             self.validity_to = now

@@ -7,6 +7,8 @@ success. These tests pin the two halves: the delete writes a marker, and the
 filter the Users searcher uses reads it.
 """
 
+from datetime import datetime, timedelta
+
 from django.contrib.auth.backends import ModelBackend
 from django.db.models import Q
 from django.test import TestCase
@@ -75,6 +77,28 @@ class UserDeleteTest(TestCase):
             .values_list("validity_to", flat=True)
             .first()
         )
+
+    def test_a_technical_user_with_an_end_date_to_come_is_ended_at_once(self):
+        user = create_test_technical_user(username="TestDeleteFuture")
+        t_user = user.t_user
+        t_user.validity_to = datetime.now() + timedelta(days=30)
+        t_user.save()
+        self.assertTrue(User.objects.get(pk=user.pk).is_active)
+
+        errors = set_user_deleted(User.objects.get(pk=user.pk))
+
+        self.assertEqual(errors, [])
+        self.assertFalse(User.objects.get(pk=user.pk).is_active)
+        self.assertLessEqual(TechnicalUser.objects.get(pk=t_user.pk).validity_to, datetime.now())
+
+    def test_deleting_an_ended_technical_user_keeps_its_end_date(self):
+        user = create_test_technical_user(username="TestDeleteEnded")
+        ended = datetime(2026, 1, 31, 12, 0)
+        TechnicalUser.objects.filter(pk=user.t_user.pk).update(validity_to=ended)
+
+        self.assertEqual(set_user_deleted(User.objects.get(pk=user.pk)), [])
+
+        self.assertEqual(TechnicalUser.objects.get(pk=user.t_user.pk).validity_to, ended)
 
     def test_a_deleted_user_cannot_sign_in(self):
         # The list filter is not the whole of a delete: the credentials have
