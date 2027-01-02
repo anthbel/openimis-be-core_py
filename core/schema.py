@@ -1963,12 +1963,19 @@ class UpdateUserMutation(OpenIMISMutation):
     def mutate_and_get_payload(cls, root, info, **data):
         payload = super().mutate_and_get_payload(root, info, **data)
         former = info.context.user
-        user = User.objects.get(id=former.id)
-        if user.get_session_auth_hash() != former.get_session_auth_hash():
-            # the caller has changed their own password or user name
-            info.context.user = user
-            keep_signed_in(info.context, user)
+        if payload.success and str(data.get("uuid")) == str(former.id):
+            user = User.objects.get(id=former.id)
+            if cls._holds_what_was_saved(user, former, data.get("password")):
+                info.context.user = user
+                keep_signed_in(info.context, user)
         return payload
+
+    @staticmethod
+    def _holds_what_was_saved(user, former, password):
+        """Whether the caller's account holds the password this update gives, or a new name and the former password."""
+        if password:
+            return user.check_password(password)
+        return user.username != former.username and user._u.password == former._u.password
 
     @classmethod
     def async_mutate(cls, user, **data):

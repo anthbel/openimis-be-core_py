@@ -55,6 +55,8 @@ def create_or_update_interactive_user(user_id, data, user_maker, connected):
             validity_to__isnull=True, login_name=data_subset["login_name"]
         ).first()
     if i_user:
+        if "password" in data:
+            i_user.check_password_known_to(get_original_user() or user_maker)
         i_user.save_history()
         [setattr(i_user, k, v) for k, v in data_subset.items()]
         if "password" in data:

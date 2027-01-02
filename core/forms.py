@@ -31,6 +31,10 @@ class TechnicalUserForm(forms.ModelForm):
 class TechnicalUserAdmin(admin.ModelAdmin):
     form = TechnicalUserForm
 
+    def save_model(self, request, obj, form, change):
+        obj.check_password_known_to(request.user)
+        super().save_model(request, obj, form, change)
+
 
 class GroupAdminForm(forms.ModelForm):
     class Meta:
