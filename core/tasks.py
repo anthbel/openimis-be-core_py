@@ -68,11 +68,13 @@ def openimis_mutation_async(mutation_id, module, class_name):
         raise exc
 
 
-@shared_task
+@shared_task(soft_time_limit=30)
 def send_password_reset_mail(username):
     """
     Sends the password reset mail of the account a user name or an address names, if there is one.
     A failure is told to the log only: whoever asked has been answered before the account is read.
+    The time limit, in seconds, is for a mail server that answers each command slowly: EMAIL_TIMEOUT
+    counts from one answer to the next.
     """
     reset_user_password(None, username)
 

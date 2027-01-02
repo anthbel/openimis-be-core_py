@@ -24,6 +24,7 @@ from graphql_jwt.refresh_token.shortcuts import get_refresh_token
 from graphql_jwt.settings import jwt_settings
 import graphene_django_optimizer as gql_optimizer
 from core.services import (
+    accepts_password_reset,
     create_or_update_interactive_user,
     create_or_update_core_user,
     create_or_update_officer,
@@ -2382,12 +2383,13 @@ class ResetPasswordMutation(graphene.relay.ClientIDMutation):
     @classmethod
     def mutate_and_get_payload(cls, root, info, username, **input):
         # The worker reads the account, so the answer and its time say nothing of it. A failure is
-        # answered only when the queue is out of reach, for every account alike.
+        # answered only when the queue or the count is out of reach, for every account alike.
         try:
-            if core.async_mutations:
-                send_password_reset_mail.delay(username)
-            else:
-                send_password_reset_mail(username)
+            if accepts_password_reset(info.context, username):
+                if core.async_mutations:
+                    send_password_reset_mail.delay(username)
+                else:
+                    send_password_reset_mail(username)
         except Exception as exc:
             logger.exception(exc)
             if core.async_mutations:

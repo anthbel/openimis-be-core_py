@@ -5,6 +5,7 @@ from django.conf import settings
 from django.contrib.auth import SESSION_KEY
 from django.contrib.sessions.backends.db import SessionStore
 from django.test import Client, TestCase, override_settings
+from graphql_jwt.refresh_token.shortcuts import create_refresh_token
 from graphql_jwt.settings import jwt_settings
 from graphql_jwt.shortcuts import get_token
 
@@ -164,6 +165,21 @@ class SignOutTest(CookieRequestTestCase):
         response, _ = self.assert_accepted(LOGOUT, HTTP_X_CSRFTOKEN=self.csrf_token())
 
         self.assertEqual(response.cookies[jwt_settings.JWT_COOKIE_NAME].value, "")
+
+    def test_a_refresh_token_is_revoked_by_a_page_of_this_site_only(self):
+        token = create_refresh_token(self.user)
+        self.browser.cookies[jwt_settings.JWT_REFRESH_TOKEN_COOKIE_NAME] = token.token
+        revoke = "mutation { revokeToken { revoked } }"
+
+        for headers in ({}, *({"HTTP_ORIGIN": origin} for origin in OTHER_ORIGINS)):
+            with self.subTest(**headers):
+                self.assert_refused(revoke, **headers)
+                token.refresh_from_db()
+                self.assertIsNone(token.revoked)
+
+        self.assert_accepted(revoke, HTTP_ORIGIN=OWN_ORIGIN)
+        token.refresh_from_db()
+        self.assertIsNotNone(token.revoked)
 
     def test_a_page_whose_token_cookie_has_ended_signs_out(self):
         self.browser.cookies[jwt_settings.JWT_COOKIE_NAME] = "ended"

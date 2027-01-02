@@ -20,6 +20,7 @@ from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
 )
 from django.contrib.auth import SESSION_KEY, authenticate, login, update_session_auth_hash
+from django_ratelimit.core import get_usage
 from graphql_jwt.settings import jwt_settings
 from graphql_jwt.shortcuts import get_token
 from graphql_jwt.utils import get_http_authorization
@@ -376,10 +377,38 @@ def check_user_unique_email(user_email):
 
 # Reset mails one account is sent in one clock hour.
 PASSWORD_RESET_MAILS_PER_HOUR = 3
+# Resets one caller may ask for. A project may count windows of two minutes or less in each process apart.
+PASSWORD_RESETS_PER_CALLER = "30/5m"
+# A mail that fails after this many seconds has waited for a silent server: no reset mail is tried during the pause.
+MAIL_SERVER_SILENCE = 3
+MAIL_SERVER_PAUSE = 180
+_MAIL_SERVER_PAUSED = "core.password_reset_mail:paused"
 
 
 def _rate_limit_cache():
     return caches[getattr(settings, "RATELIMIT_USE_CACHE", "default")]
+
+
+def accepts_password_reset(request, username):
+    """Whether a reset is worth a look at the account: a name an account can have, from a caller within the limit.
+
+    Nothing here reads the account. Once a caller is over the limit, the other resets of the same
+    document are refused without a count.
+    """
+    if len(username) > InteractiveUser._meta.get_field("email").max_length:
+        return False
+    if getattr(request, "_password_resets_used_up", False):
+        return False
+    usage = get_usage(
+        request, group="core.password_reset", key=getattr(settings, "RATELIMIT_KEY", "ip"),
+        rate=PASSWORD_RESETS_PER_CALLER, increment=True,
+    )
+    if not usage or not usage["should_limit"]:
+        return True
+    request._password_resets_used_up = True
+    if usage["count"] == usage["limit"] + 1:
+        logger.warning("Password resets of one caller over %s: no mail for the next ones", PASSWORD_RESETS_PER_CALLER)
+    return False
 
 
 def _count_password_reset_mail(user):
@@ -420,6 +449,10 @@ def reset_user_password(request, username):
     if not user:
         return None
 
+    if _rate_limit_cache().get(_MAIL_SERVER_PAUSED):
+        logger.error("Password reset mail not sent to user %s: the mail server was silent a moment ago", user)
+        return None
+
     count_key = _count_password_reset_mail(user)
     if count_key is None:
         logger.warning("Password reset mail limit reached for user %s", user)
@@ -443,13 +476,19 @@ def reset_user_password(request, username):
                 "user": user,
             },
         )
-        email_to_send = send_mail(
-            subject="[OpenIMIS] Reset Password",
-            message=message,
-            from_email=_password_reset_mail_sender(),
-            recipient_list=[user.email],
-            fail_silently=False,
-        )
+        started = time.monotonic()
+        try:
+            email_to_send = send_mail(
+                subject="[OpenIMIS] Reset Password",
+                message=message,
+                from_email=_password_reset_mail_sender(),
+                recipient_list=[user.email],
+                fail_silently=False,
+            )
+        except Exception:
+            if time.monotonic() - started >= MAIL_SERVER_SILENCE:
+                _rate_limit_cache().set(_MAIL_SERVER_PAUSED, 1, MAIL_SERVER_PAUSE)
+            raise
         # The log records the user and the sending; the link is in the message only.
         logger.info("Password reset message sent to user %s", user)
         return email_to_send
