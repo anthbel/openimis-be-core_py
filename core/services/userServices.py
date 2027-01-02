@@ -1,14 +1,16 @@
 import logging
+import time
+from contextlib import suppress
 from gettext import gettext as _
 
 from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.tokens import default_token_generator
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail, BadHeaderError
 from django.template import loader
 from django.utils.http import urlencode
-from django_ratelimit.core import is_ratelimited
 from core.cache_control import cache_delete, invalidate_user_rights
 from core.apps import CoreConfig
 from core.models.user import User, InteractiveUser, Officer, UserRole, UserManager
@@ -352,22 +354,28 @@ def check_user_unique_email(user_email):
     return []
 
 
-# Reset mails one account is sent in one period.
-PASSWORD_RESET_MAIL_RATE = "3/h"
+# Reset mails one account is sent in one clock hour.
+PASSWORD_RESET_MAILS_PER_HOUR = 3
 
 
-def _password_reset_mail_allowed(request, user):
-    """Counts this request against the account, and is False once the period's number is passed.
+def _count_password_reset_mail(user):
+    """Counts a reset mail against the account before it is sent, in the Django cache.
 
-    The count lives in the Django cache django-ratelimit uses.
+    Returns the key holding the count, or None when the hour's number is used up.
+    A mail that is not sent is taken off the count with `_uncount_password_reset_mail`.
     """
-    return not is_ratelimited(
-        request,
-        group="core.password_reset_mail",
-        key=lambda group, request: str(user.pk),
-        rate=PASSWORD_RESET_MAIL_RATE,
-        increment=True,
-    )
+    key = f"core.password_reset_mail:{user.pk}:{int(time.time()) // 3600}"
+    cache.add(key, 0, 3600)
+    with suppress(ValueError):  # a cache that keeps nothing holds no count
+        if cache.incr(key) > PASSWORD_RESET_MAILS_PER_HOUR:
+            cache.decr(key)
+            return None
+    return key
+
+
+def _uncount_password_reset_mail(key):
+    with suppress(ValueError):
+        cache.decr(key)
 
 
 def _password_reset_mail_sender():
@@ -387,19 +395,20 @@ def reset_user_password(request, username):
     if not user:
         return None
 
-    if not _password_reset_mail_allowed(request, user):
+    count_key = _count_password_reset_mail(user)
+    if count_key is None:
         logger.warning("Password reset mail limit reached for user %s", user)
         return None
 
-    user.clear_refresh_tokens()
-
-    if not user.email:
-        raise ValidationError(
-            f"User {username} cannot reset password because he has no email address"
-        )
-
-    token = default_token_generator.make_token(user)
     try:
+        user.clear_refresh_tokens()
+
+        if not user.email:
+            raise ValidationError(
+                f"User {username} cannot reset password because he has no email address"
+            )
+
+        token = default_token_generator.make_token(user)
         params = urlencode({"token": token})
         reset_url = f"{settings.FRONTEND_URL}/set_password?{params}"
         message = loader.render_to_string(
@@ -420,4 +429,8 @@ def reset_user_password(request, username):
         logger.info("Password reset message sent to user %s", user)
         return email_to_send
     except BadHeaderError:
+        _uncount_password_reset_mail(count_key)
         return ValueError("Invalid header found.")
+    except Exception:
+        _uncount_password_reset_mail(count_key)
+        raise

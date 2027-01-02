@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from django.conf import settings
 from django.core import mail
 from django.core.cache import caches
+from django.core.exceptions import ValidationError
 from django.test import TestCase, override_settings
 from django.test.client import RequestFactory
 from graphql_jwt.refresh_token.shortcuts import create_refresh_token
@@ -32,6 +33,12 @@ def account(username):
 
 def request_reset(username):
     return reset_user_password(RequestFactory().post("/"), username)
+
+
+def failing_server(**kwargs):
+    return mock.patch(
+        "core.services.userServices.send_mail", side_effect=ConnectionRefusedError, **kwargs
+    )
 
 
 def link_token(message):
@@ -102,6 +109,39 @@ class ResetMailLimitTest(TestCase):
 
         self.assertEqual(len(mail.outbox), 4)
 
+    def _failing_request(self):
+        with failing_server(), self.assertRaises(ConnectionRefusedError):
+            request_reset(self.user.username)
+
+    def test_a_failed_sending_is_not_counted(self):
+        self._request(2)
+        for _ in range(4):
+            self._failing_request()
+        self._request(2)
+
+        self.assertEqual(len(mail.outbox), 3)
+
+    def test_requests_made_while_a_mail_is_being_sent_are_counted(self):
+        asked = []
+
+        def send(**kwargs):
+            asked.append(kwargs["recipient_list"])
+            if len(asked) < 6:
+                request_reset(self.user.username)
+            return 1
+
+        with mock.patch("core.services.userServices.send_mail", side_effect=send):
+            request_reset(self.user.username)
+
+        self.assertEqual(len(asked), 3)
+
+    def test_an_account_without_an_address_is_refused_every_time(self):
+        nobody = create_test_interactive_user(username="reset_no_mail", custom_props={"email": ""})
+
+        for _ in range(4):
+            with self.assertRaises(ValidationError):
+                request_reset(nobody.username)
+
     def test_a_link_already_sent_still_sets_the_password(self):
         self._request(5)
 
@@ -137,3 +177,11 @@ class ResetMailAnswerTest(openIMISGraphQLTestCase):
         expected = {"data": {"resetPassword": {"success": True, "error": None}}}
         self.assertEqual(sent + [over_the_limit, unknown], [expected] * 5)
         self.assertEqual(len(mail.outbox), 3)
+
+    def test_no_success_is_answered_while_the_mail_cannot_be_sent(self):
+        user = account("reset_unsent")
+
+        with failing_server():
+            answers = [self._answer(user.username)["data"]["resetPassword"] for _ in range(5)]
+
+        self.assertEqual([answer["success"] for answer in answers], [False] * 5)
