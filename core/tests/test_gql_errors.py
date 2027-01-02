@@ -211,7 +211,7 @@ class CheckCsrfTokenTest(TestCase):
 
     def enforced(self):
         """CSRF is skipped in dev and under the test runner; force it on."""
-        patched = patch("core.schema.settings")
+        patched = patch("core.csrf.settings")
         settings = patched.start()
         self.addCleanup(patched.stop)
         settings.MODE = "prod"
