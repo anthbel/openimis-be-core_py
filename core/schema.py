@@ -92,6 +92,7 @@ from core.gql_queries import (
     CustomFilterOptionGQLType,
     MaxLengthConstraintsGQLType,
     check_node_lookup,
+    check_signed_in,
 )
 from core.utils import (  # noqa: 401
     ExtendedConnection,
@@ -1099,6 +1100,7 @@ class Query(graphene.ObjectType):
 
     def resolve_claim_admins(self, info, search=None, **kwargs):
         user = info.context.user
+        check_signed_in(user)
         if not user.has_perms(CoreConfig.gql_query_claim_administrator_perms):
             # Without the query right, a user is still allowed to see the claim
             # administrator they are themselves linked to: the frontend relies on
@@ -1130,6 +1132,7 @@ class Query(graphene.ObjectType):
         return ClaimAdmin.get_queryset(ClaimAdmin.objects.filter(*filters), user)
 
     def resolve_username_length(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_users_perms):
             raise PermissionDenied(_("unauthorized"))
         return CoreConfig.username_code_length
@@ -1144,12 +1147,14 @@ class Query(graphene.ObjectType):
         }
 
     def resolve_validate_role_name(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_roles_perms):
             raise PermissionDenied(_("unauthorized"))
         errors = check_role_unique_name(name=kwargs["role_name"])
         return False if errors else True
 
     def resolve_validate_username(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_users_perms):
             raise PermissionDenied(_("unauthorized"))
         if User.objects.filter(username=kwargs["username"]).exists():
@@ -1161,6 +1166,7 @@ class Query(graphene.ObjectType):
         return MaxLengthConstraintsGQLType()
 
     def resolve_validate_user_email(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_users_perms):
             raise PermissionDenied(_("unauthorized"))
         errors = check_user_unique_email(user_email=kwargs["user_email"])
@@ -1169,6 +1175,7 @@ class Query(graphene.ObjectType):
     def resolve_enrolment_officers(self, info, **kwargs):
         from .models import Officer
 
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(
             CoreConfig.gql_query_enrolment_officers_perms
         ):
@@ -1190,6 +1197,7 @@ class Query(graphene.ObjectType):
     def resolve_substitution_enrolment_officers(self, info, **kwargs):
         from .models import Officer
 
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(
             CoreConfig.gql_query_enrolment_officers_perms
         ):
@@ -1227,6 +1235,7 @@ class Query(graphene.ObjectType):
         )
 
     def resolve_interactiveUsers(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_users_perms):
             raise PermissionError("Unauthorized")
         filters = []
@@ -1285,12 +1294,11 @@ class Query(graphene.ObjectType):
         **kwargs,
     ):
         user = info.context.user
+        check_signed_in(user)
         if not user.has_perms(CoreConfig.gql_query_users_perms):
             # Without the query right, a user is still allowed to see their own
             # record: the frontend reads the logged-in user profile through this
             # query. Anything else stays unauthorized.
-            if user.is_anonymous or not getattr(user, "id", None):
-                raise PermissionError("Unauthorized")
             return User.objects.filter(id=user.id)
 
         user_filters = [Q(t_user__isnull=True)]
@@ -1425,6 +1433,7 @@ class Query(graphene.ObjectType):
         return user_query.filter(*user_filters).distinct()
 
     def resolve_role(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_roles_perms):
             raise PermissionError("Unauthorized")
         filters = []
@@ -1468,6 +1477,7 @@ class Query(graphene.ObjectType):
         return gql_optimizer.query(query.filter(*filters), info)
 
     def resolve_role_right(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_roles_perms):
             raise PermissionError("Unauthorized")
         filters = []
@@ -1486,6 +1496,7 @@ class Query(graphene.ObjectType):
         """
         from core.apps import CoreConfig  # Import here to avoid circular imports
 
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_roles_perms):
             raise PermissionError("Unauthorized")
 
@@ -1510,9 +1521,7 @@ class Query(graphene.ObjectType):
         return ModulePermissionsListGQLType(module_perms_list=config)
 
     def resolve_custom_filters(self, info, **kwargs):
-        user = info.context.user
-        if type(user) is AnonymousUser or not user.id:
-            raise PermissionError("Unauthorized")
+        check_signed_in(info.context.user)
 
         module_name, object_type_name, uuid_of_object, additional_params = (
             Query._obtain_params_from_custom_filter_graphql_query(**kwargs)

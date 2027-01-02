@@ -35,6 +35,10 @@ None
 * modules_permissions
 * languages
 
+A caller who is not signed in gets HTTP 401 with the code `UNAUTHENTICATED` from every query that asks for a right or for
+a signed-in user, lists included. The module configurations, the length constraints and the password policy are public:
+the front end reads them before the sign-in. `user` and the obligatory fields answer null.
+
 A lookup by node id (`node(id)`) needs the right its list query checks: the user right for a user, the role right for a
 role or a role right, the officer and claim administrator rights for theirs. A caller reads their own record (user,
 officer, claim administrator) and their own mutation logs without it.
