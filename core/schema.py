@@ -49,7 +49,6 @@ from django.core.exceptions import ValidationError, PermissionDenied
 from core.gql_errors import (
     AuthenticationRequired,
     CodedGraphQLError,
-    CsrfTokenInvalid,
     LockedOut,
     safe_error_message,
 )
@@ -99,6 +98,7 @@ from core.utils import (  # noqa: 401
     filter_validity
 )
 from core.cache_control import invalidate_role_rights
+from core.csrf import check_csrf_token as _check_csrf_token, require_csrf_token, require_own_page
 from core.models import (
     ModuleConfiguration,
     FieldControl,
@@ -223,23 +223,6 @@ class ParsedJSONString(graphene.JSONString):
         return ParsedJSONString.parse_keys(
             graphene.JSONString.parse_value(value), to_snake_case
         )
-
-
-def _check_csrf_token(request):
-    user_agent = request.headers.get("User-Agent", "")
-    mode = str(getattr(settings, "MODE", "")).lower()
-    is_testing = getattr(settings, "IS_TESTING", False)
-    if not (mode == 'dev' or is_testing or any(
-        bypass in user_agent
-        for bypass in getattr(settings, "USER_AGENT_CSRF_BYPASS", [])
-    )):
-        # .get(), not [...]: a missing token is the common case (expired or
-        # fresh session) and used to surface as KeyError('csrftoken'), which
-        # told the client nothing and never matched the message below.
-        session_csrf = (getattr(request, "session", None) or {}).get("csrftoken")
-        request_csrf = request.META.get("HTTP_X_CSRFTOKEN")
-        if not session_csrf or not request_csrf or session_csrf != request_csrf:
-            raise CsrfTokenInvalid("CSRF token missing or incorrect.")
 
 
 class OpenIMISJSONEncoder(DjangoJSONEncoder):
@@ -2361,6 +2344,7 @@ class ChangePasswordMutation(graphene.relay.ClientIDMutation):
     def mutate_and_get_payload(
         cls, root, info, new_password, old_password=None, username=None, **input
     ):
+        require_csrf_token(info.context)
         try:
             user = info.context.user
             if type(user) is AnonymousUser or not user.id:
@@ -2504,6 +2488,7 @@ class LogoutMutation(graphene.Mutation):
     @classmethod
     def mutate(cls, root, info):
         request = info.context
+        require_own_page(request)
 
         cls._revoke_refresh_token(request)
         cls._flush_django_session(request)
@@ -2555,6 +2540,43 @@ class LogoutMutation(graphene.Mutation):
         request.delete_refresh_token_cookie = True
 
 
+class RefreshTokenMutation(graphql_jwt.mutations.Refresh):
+    """Renews the token given as an argument, or the one of the cookie."""
+
+    class Meta:
+        name = "Refresh"
+
+    @classmethod
+    def mutate(cls, root, info, **kwargs):
+        if not any(kwargs.values()):
+            require_csrf_token(info.context)
+        return super().mutate(root, info, **kwargs)
+
+
+class OwnPageMixin:
+    """For the operations that take the session from a browser."""
+
+    @classmethod
+    def mutate(cls, root, info, **kwargs):
+        require_own_page(info.context)
+        return super().mutate(root, info, **kwargs)
+
+
+class RevokeTokenMutation(OwnPageMixin, graphql_jwt.mutations.Revoke):
+    class Meta:
+        name = "Revoke"
+
+
+class DeleteTokenCookieMutation(OwnPageMixin, graphql_jwt.DeleteJSONWebTokenCookie):
+    class Meta:
+        name = "DeleteJSONWebTokenCookie"
+
+
+class DeleteRefreshTokenCookieMutation(OwnPageMixin, graphql_jwt.DeleteRefreshTokenCookie):
+    class Meta:
+        name = "DeleteRefreshTokenCookie"
+
+
 class Mutation(graphene.ObjectType):
     create_role = CreateRoleMutation.Field()
     update_role = UpdateRoleMutation.Field()
@@ -2573,14 +2595,14 @@ class Mutation(graphene.ObjectType):
 
     token_auth = OpenimisObtainJSONWebToken.Field()
     verify_token = graphql_jwt.mutations.Verify.Field()
-    refresh_token = graphql_jwt.mutations.Refresh.Field()
-    revoke_token = graphql_jwt.mutations.Revoke.Field()
+    refresh_token = RefreshTokenMutation.Field()
+    revoke_token = RevokeTokenMutation.Field()
 
     # Kept for backward compatibility with older front ends. They only clear the
     # browser cookies; new callers must use `logout`, which also tears down the
     # server-side session.
-    delete_token_cookie = graphql_jwt.DeleteJSONWebTokenCookie.Field()
-    delete_refresh_token_cookie = graphql_jwt.DeleteRefreshTokenCookie.Field()
+    delete_token_cookie = DeleteTokenCookieMutation.Field()
+    delete_refresh_token_cookie = DeleteRefreshTokenCookieMutation.Field()
     logout = LogoutMutation.Field()
     get_csrf_token = GetCsrfTokenMutation.Field()
 
