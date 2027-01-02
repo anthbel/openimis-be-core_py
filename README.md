@@ -35,6 +35,10 @@ None
 * modules_permissions
 * languages
 
+A caller who is not signed in gets HTTP 401 with the code `UNAUTHENTICATED` from every query that asks for a right or for
+a signed-in user, lists included. The module configurations, the length constraints and the password policy are public:
+the front end reads them before the sign-in. `user` and the obligatory fields answer null.
+
 A lookup by node id (`node(id)`) needs the right its list query checks: the user right for a user, the role right for a
 role or a role right, the officer and claim administrator rights for theirs. A caller reads their own record (user,
 officer, claim administrator) and their own mutation logs without it.
@@ -464,6 +468,7 @@ class IndividualConfig(AppConfig):
 * `anon_fields`: List of fields to be masked.
      - Fields within JSON structures should be referenced using dot notation.
      - Example: ['first_name', 'json_ext.beneficiary_data_source', 'json_ext.educated_level']
+     - A path that reaches a list masks each of its entries: 'json_ext.contacts.phone' masks the phone of every contact. A masked value that is a list is masked entry by entry.
 
 #### 5. Register masking in apps.py
 * Ensure the masking is applied by registration it in the apps.py file within the business module.

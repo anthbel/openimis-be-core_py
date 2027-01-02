@@ -64,6 +64,16 @@ def check_linked_object_access(is_own_record, info):
         raise PermissionDenied(_("unauthorized"))
 
 
+def check_signed_in(user):
+    """
+    Refuse a caller who is not signed in with HTTP 401 and the code
+    UNAUTHENTICATED, which the front end reads as an ended session. Called before
+    a right is checked: such a caller holds none and would be told FORBIDDEN.
+    """
+    if user is None or user.is_anonymous or not getattr(user, "id", None):
+        raise AuthenticationRequired()
+
+
 def check_node_lookup(info, node_id, perms, own=None):
     """
     Gate a lookup by node id: the caller is signed in, then holds `perms`, the
@@ -75,8 +85,7 @@ def check_node_lookup(info, node_id, perms, own=None):
     starts from.
     """
     user = info.context.user
-    if user is None or user.is_anonymous or not getattr(user, "id", None):
-        raise AuthenticationRequired()
+    check_signed_in(user)
     own_id = getattr(user, own, None) if own else None
     if own_id is not None and str(own_id) == node_id:
         return
