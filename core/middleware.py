@@ -1,11 +1,14 @@
 import logging
-from django.contrib.auth import authenticate
+from django.contrib.auth import SESSION_KEY, authenticate
+from django.contrib.auth.models import AnonymousUser
 from django.utils.timezone import now
 from django_ratelimit.core import is_ratelimited
 from rest_framework.exceptions import JsonResponse
 from django.conf import settings
 from graphql_jwt.middleware import JSONWebTokenMiddleware
+from graphql_jwt.utils import get_http_authorization
 
+from core.jwt_authentication import JSONWebTokenBackend
 from core.utils import (
     impersonation_target_id,
     clear_current_user,
@@ -53,7 +56,21 @@ class CustomJSONWebTokenMiddleware(JSONWebTokenMiddleware):
     first resolved field of a request pays for the extra authenticate() call.
     The impersonated user is deliberately never written to the parent's
     per-path cache.
+
+    A token names the user of a request over the session, as in the REST API; the
+    session does when the request carries no token.
     """
+
+    @staticmethod
+    def _token_replaces_session(context):
+        return (
+            SESSION_KEY in getattr(context, "session", ())
+            and get_http_authorization(context) is not None
+            and get_original_user() is None
+            and not getattr(context, "_token_read", False)
+            # set by tokenAuth: the user who has just signed in stays the user of the request
+            and not getattr(context, "_jwt_token_auth", False)
+        )
 
     def resolve(self, next, root, info, **kwargs):
         context = info.context
@@ -68,6 +85,12 @@ class CustomJSONWebTokenMiddleware(JSONWebTokenMiddleware):
             user = authenticate(request=context, **kwargs)
             if user is not None:
                 context.user = user
+            return next(root, info, **kwargs)
+
+        if self._token_replaces_session(context) and self.authenticate_context(info, **kwargs):
+            # Raises when the token is not valid. A token that names no user leaves the request without one.
+            context.user = JSONWebTokenBackend().authenticate(request=context) or AnonymousUser()
+            context._token_read = True
             return next(root, info, **kwargs)
 
         return super().resolve(next, root, info, **kwargs)

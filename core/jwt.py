@@ -5,11 +5,11 @@ from graphql_jwt.settings import jwt_settings
 from graphql_jwt.signals import token_issued
 from django.apps import apps
 from django.utils import timezone
+from django.utils.crypto import salted_hmac
 from django.dispatch import receiver
 import logging
 import uuid
 from datetime import datetime
-from core.models import InteractiveUser
 
 logger = logging.getLogger(__file__)
 
@@ -41,7 +41,7 @@ def jwt_decode_user_key(token, context=None):
     # First decode the token without validating it, so we can extract the username
     not_validated = jwt.decode(
         token,
-        get_jwt_key(encode=False, context=context),
+        get_jwt_key(encode=False),
         options={
             "verify_exp": jwt_settings.JWT_VERIFY_EXPIRATION,
             "verify_aud": jwt_settings.JWT_AUDIENCE is not None,
@@ -52,23 +52,9 @@ def jwt_decode_user_key(token, context=None):
         issuer=jwt_settings.JWT_ISSUER,
         algorithms=[jwt_settings.JWT_ALGORITHM],
     )
-    if not_validated and not_validated.get("username"):
-        user_class = apps.get_model("core", "User")
-        # no .only() here: it clones the queryset and drops the result cache
-        # that CachedManager.filter() just populated, forcing a round trip
-        db_user = user_class.objects.filter(
-            username=not_validated.get("username"),
-            *user_class.filter_validity()
-        ).first()
-        if db_user and db_user.i_user and db_user.i_user.private_key:
-            key = db_user.i_user.private_key
-        else:
-            key = get_jwt_key(encode=False)
-    else:
-        key = get_jwt_key(encode=False)
     return jwt.decode(
         token,
-        key,
+        get_jwt_key(encode=False, payload=not_validated),
         options={
             "verify_exp": jwt_settings.JWT_VERIFY_EXPIRATION,
             "verify_aud": jwt_settings.JWT_AUDIENCE is not None,
@@ -82,9 +68,7 @@ def jwt_decode_user_key(token, context=None):
 
 
 def get_jwt_key(encode=True, context=None, payload=None):
-    user_key = extract_private_key_from_context(context)
-    if user_key is None and payload is not None:
-        user_key = extract_private_key_from_payload(payload)
+    user_key = get_user_key(payload, context) if payload else None
     if user_key:
         return user_key
 
@@ -99,24 +83,29 @@ def get_jwt_key(encode=True, context=None, payload=None):
         )
 
 
-def extract_private_key_from_payload(payload):
-    # Get user private key from payload. This covers the refresh token mutation
+def get_user_key(payload, context=None):
+    """The key of the user a token names, None when the shared key signs that user's tokens.
 
-    if "username" in payload:
-        user = InteractiveUser.objects.filter(
-            login_name=payload["username"],
-            *InteractiveUser.filter_validity()
+    It changes with the user's password: a token issued before a password change is refused.
+    """
+    username = payload.get("username")
+    if not username:
+        return None
+    user = getattr(context, "user", None)
+    if getattr(user, "username", None) != username:
+        user_class = apps.get_model("core", "User")
+        # no .only() here: it clones the queryset and drops the result cache
+        # that CachedManager.filter() just populated, forcing a round trip
+        user = user_class.objects.filter(
+            username=username,
+            *user_class.filter_validity()
         ).first()
-        if user:
-            return user.private_key
-
-
-def extract_private_key_from_context(context):
-    if (
-        context
-        and context.user
-        and hasattr(context.user, "i_user")
-        and hasattr(context.user.i_user, "private_key")
-    ):
-        return context.user.i_user.private_key
+    if user is None:
+        return None
+    if user.i_user:
+        return user.i_user.private_key
+    if user.t_user:
+        return salted_hmac(
+            "core.jwt.get_user_key", user.t_user.password, secret=jwt_settings.JWT_SECRET_KEY, algorithm="sha256"
+        ).hexdigest()
     return None
