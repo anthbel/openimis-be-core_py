@@ -1,4 +1,4 @@
-"""The interactiveUsers query and an interactive user read by id."""
+"""The interactive users a caller reads: the interactiveUsers query, a lookup by id and a relation."""
 
 import json
 from datetime import datetime
@@ -21,6 +21,7 @@ query ($history: Boolean, $mutation: String) {
   }
 }
 """
+LANGUAGES = "{ languages { interactiveuserSet { edges { node { loginName } } } } }"
 NODE = "query ($id: ID!) { node(id: $id) { ... on InteractiveUserGQLType { loginName } } }"
 
 
@@ -47,6 +48,15 @@ class InteractiveUserQueries(openIMISGraphQLTestCase):
     def _logins(self, content):
         self.assertNotIn("errors", content)
         return {edge["node"]["loginName"] for edge in content["data"]["interactiveUsers"]["edges"]}
+
+    def _logins_through_languages(self, user):
+        content = self._run(LANGUAGES, user)
+        self.assertNotIn("errors", content)
+        return {
+            edge["node"]["loginName"]
+            for language in content["data"]["languages"]
+            for edge in language["interactiveuserSet"]["edges"]
+        }
 
     def _node(self, reader, of):
         return self._run(NODE, reader, id=to_global_id("InteractiveUserGQLType", of.i_user.id))
@@ -99,6 +109,14 @@ class InteractiveUsersWithRowSecurityTest(InteractiveUserQueries):
             {"data": {"node": {"loginName": "iuq_other"}}},
         )
 
+    def test_a_relation_gives_a_user_without_the_right_their_own_record(self):
+        self.assertEqual(self._logins_through_languages(self.plain), {"iuq_plain"})
+
+    def test_a_relation_gives_a_holder_of_the_users_right_every_record(self):
+        logins = self._logins_through_languages(self.reader)
+
+        self.assertTrue({"iuq_reader", "iuq_plain", "iuq_other"} <= logins, logins)
+
     def test_an_anonymous_caller_gets_no_row(self):
         info = Mock(spec=ResolveInfo)
         info.context = SimpleNamespace(user=AnonymousUser())
@@ -110,3 +128,11 @@ class InteractiveUsersWithRowSecurityTest(InteractiveUserQueries):
 class InteractiveUsersWithoutRowSecurityTest(InteractiveUserQueries):
     def test_the_list_is_refused_without_the_users_right(self):
         self._assert_refused(self._run(LIST, self.plain), "interactiveUsers")
+
+    def test_a_relation_gives_a_user_without_the_right_their_own_record(self):
+        self.assertEqual(self._logins_through_languages(self.plain), {"iuq_plain"})
+
+    def test_an_anonymous_caller_gets_no_row(self):
+        self.assertFalse(
+            InteractiveUser.get_queryset(InteractiveUser.objects.all(), AnonymousUser()).exists()
+        )

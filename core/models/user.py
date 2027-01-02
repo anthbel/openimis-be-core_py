@@ -460,9 +460,12 @@ class InteractiveUser(OpenIMISMigrationModel):
     def get_queryset(cls, queryset, user):
         if isinstance(user, ResolveInfo):
             user = user.context.user
-        if settings.ROW_SECURITY and user.is_anonymous:
-            return queryset.filter(id=-1)
-        return queryset
+        from core.apps import CoreConfig
+
+        # A caller without the users right is given their own record only.
+        if not user.is_anonymous and user.has_perms(CoreConfig.gql_query_users_perms):
+            return queryset
+        return queryset.filter(id=getattr(user, "i_user_id", None) or -1)
 
     class Meta:
         managed = True
