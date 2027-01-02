@@ -439,6 +439,7 @@ class IndividualConfig(AppConfig):
 * `anon_fields`: List of fields to be masked.
      - Fields within JSON structures should be referenced using dot notation.
      - Example: ['first_name', 'json_ext.beneficiary_data_source', 'json_ext.educated_level']
+     - A path that reaches a list masks each of its entries: 'json_ext.contacts.phone' masks the phone of every contact. A masked value that is a list is masked entry by entry.
 
 #### 5. Register masking in apps.py
 * Ensure the masking is applied by registration it in the apps.py file within the business module.
