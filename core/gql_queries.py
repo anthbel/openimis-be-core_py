@@ -153,7 +153,7 @@ class UserRoleGQLType(DjangoObjectType):
 
     @classmethod
     def get_queryset(cls, queryset, info):
-        return Role.get_queryset(queryset, info)
+        return UserRole.get_queryset(queryset, info)
 
 
 class RoleRightGQLType(DjangoObjectType):
@@ -282,11 +282,22 @@ class InteractiveUserGQLType(DjangoObjectType):
         return InteractiveUser.get_queryset(queryset, info)
 
 
+def account_field(name):
+    """A resolver that gives the attribute ``name`` of a User under `check_linked_object_access`."""
+    def resolve(self, info, **kwargs):
+        check_linked_object_access(is_own_user_record(self, info), info)
+        return getattr(self, name, None)
+    return resolve
+
+
 class UserGQLType(DjangoObjectType):
     """
     This type provides an abstraction of the various user types, TechnicalUser and InteractiveUser. It corresponds
     to the core_User table added in the modular version. The TechnicalUser is for now not exposed here as it is not
     managed through this API.
+
+    Many records name their author or their actor through this type. The user name, last name and other names are
+    given to whoever reads the record; the other fields of the account need the users right, or are the caller's own.
     """
 
     client_mutation_id = graphene.String()
@@ -318,6 +329,13 @@ class UserGQLType(DjangoObjectType):
     @classmethod
     def get_queryset(cls, queryset, info):
         return User.get_queryset(queryset, info)
+
+    resolve_i_user = account_field("i_user")
+    resolve_email = account_field("email")
+    resolve_phone = account_field("phone")
+    resolve_rights = account_field("rights")
+    resolve_is_superuser = account_field("is_superuser")
+    resolve_mutations = account_field("mutations")
 
     # healthFacility, officer and claimAdmin hang off the User row with no right
     # of their own, so without these guards the self fallback of resolve_users

@@ -338,6 +338,17 @@ class RoleRight(VersionedModel):
         db_table = "tblRoleRight"
 
 
+def readable_accounts(queryset, user, field):
+    """Rows whose interactive user, named by ``field``, ``user`` may read: all with the users right, or their own."""
+    if isinstance(user, ResolveInfo):
+        user = user.context.user
+    from core.apps import CoreConfig
+
+    if not user.is_anonymous and user.has_perms(CoreConfig.gql_query_users_perms):
+        return queryset
+    return queryset.filter(**{field: getattr(user, "i_user_id", None) or -1})
+
+
 class InteractiveUser(StoredPasswordMixin, OpenIMISMigrationModel):
     UNIQUE_FIELDS = {"pk", "uuid", "id", "login_name"}
     USE_CACHE = not getattr(settings, "IS_TESTING", False)
@@ -547,14 +558,7 @@ class InteractiveUser(StoredPasswordMixin, OpenIMISMigrationModel):
 
     @classmethod
     def get_queryset(cls, queryset, user):
-        if isinstance(user, ResolveInfo):
-            user = user.context.user
-        from core.apps import CoreConfig
-
-        # A caller without the users right is given their own record only.
-        if not user.is_anonymous and user.has_perms(CoreConfig.gql_query_users_perms):
-            return queryset
-        return queryset.filter(id=getattr(user, "i_user_id", None) or -1)
+        return readable_accounts(queryset, user, "id")
 
     class Meta:
         managed = True
@@ -809,6 +813,10 @@ class UserRole(VersionedModel):
         Role, models.DO_NOTHING, db_column="RoleID", related_name="user_roles"
     )
     audit_user_id = models.IntegerField(db_column="AudituserID", blank=True, null=True)
+
+    @classmethod
+    def get_queryset(cls, queryset, user):
+        return readable_accounts(queryset, user, "user_id")
 
     class Meta:
         managed = True

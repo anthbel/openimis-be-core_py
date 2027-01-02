@@ -39,8 +39,13 @@ A lookup by node id (`node(id)`) needs the right its list query checks: the user
 role or a role right, the officer and claim administrator rights for theirs. A caller reads their own record (user,
 officer, claim administrator) and their own mutation logs without it.
 
-A relation that lists interactive users, such as the users of a language, gives a caller without the user right their
-own record only.
+A relation that lists interactive users or role assignments, such as the users of a language or of a role, gives a
+caller without the user right their own record only.
+
+A record names its author or its actor with a user (`userCreated`, `userUpdated`, `user`). Whoever reads the record
+reads `id`, `version`, `username`, `lastName` and `otherNames` there; the other fields of the account (e-mail, phone,
+interactive user, officer, claim administrator, health facility, rights, superuser flag, user types, mutations) need the
+user right, or are the caller's own.
 
 ## GraphQL Mutations
 * createRole
