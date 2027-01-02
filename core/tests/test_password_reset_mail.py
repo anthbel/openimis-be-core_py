@@ -10,12 +10,16 @@ from django.conf import settings
 from django.core import mail
 from django.core.cache import caches
 from django.core.exceptions import ValidationError
+from django.db import connection
 from django.test import TestCase, override_settings
 from django.test.client import RequestFactory
+from django.test.utils import CaptureQueriesContext
 from graphql_jwt.refresh_token.shortcuts import create_refresh_token
 
+import core
 from core.models.openimis_graphql_test_case import openIMISGraphQLTestCase
 from core.services import reset_user_password, set_user_password
+from core.tasks import send_password_reset_mail
 from core.test_helpers import create_test_interactive_user
 
 RESET = """
@@ -178,10 +182,105 @@ class ResetMailAnswerTest(openIMISGraphQLTestCase):
         self.assertEqual(sent + [over_the_limit, unknown], [expected] * 5)
         self.assertEqual(len(mail.outbox), 3)
 
-    def test_no_success_is_answered_while_the_mail_cannot_be_sent(self):
+    def test_the_answer_does_not_tell_that_no_mail_left(self):
         user = account("reset_unsent")
+        nobody = create_test_interactive_user(username="reset_no_address", custom_props={"email": ""})
+        answers = []
 
+        with failing_server(), self.assertLogs(level="ERROR") as logs:
+            for username in (user.username, nobody.username, "nobody_of_that_name"):
+                answers.append(self._answer(username))
+
+        self.assertEqual(answers, [{"data": {"resetPassword": {"success": True, "error": None}}}] * 3)
+        written = "\n".join(logs.output)
+        self.assertIn(f"Password reset mail not sent to user {user}: ConnectionRefusedError", written)
+        self.assertIn(f"Password reset mail not sent to user {nobody}", written)
+        self.assertNotIn("nobody_of_that_name", written)
+
+
+class ResetMailWorkerTest(openIMISGraphQLTestCase):
+    """With asynchronous mutations the request queues the user name and reads no account."""
+
+    def setUp(self):
+        caches["default"].clear()
+        self.user = account("reset_queue")
+        self.nobody = create_test_interactive_user(username="reset_queue_bare", custom_props={"email": ""})
+        asynchronous = mock.patch.object(core, "async_mutations", True)
+        asynchronous.start()
+        self.addCleanup(asynchronous.stop)
+
+    def _ask(self, username):
+        with CaptureQueriesContext(connection) as queries:
+            content = json.loads(self.query(RESET, variables={"username": username}).content)
+        return content, [re.sub(r"'[^']*'", "?", query["sql"]) for query in queries]
+
+    def _over_the_limit(self):
+        user = account("reset_queue_over")
+        for _ in range(4):
+            send_password_reset_mail(user.username)
+        return user
+
+    def test_every_request_does_the_same_work(self):
+        names = [
+            self.user.username, self.user.email, self.nobody.username, self._over_the_limit().username,
+            "nobody_of_that_name",
+        ]
+        mail.outbox.clear()
+
+        with mock.patch("core.schema.send_password_reset_mail.delay") as queue:
+            asked = [self._ask(name) for name in names]
+
+        content, queries = asked[0]
+        self.assertEqual(content, {"data": {"resetPassword": {"success": True, "error": None}}})
+        self.assertEqual(asked, [(content, queries)] * len(names))
+        self.assertEqual([call.args for call in queue.call_args_list], [(name,) for name in names])
+        self.assertEqual(mail.outbox, [])
+
+    def test_a_queue_out_of_reach_is_answered_alike_for_every_account(self):
+        with mock.patch("core.schema.send_password_reset_mail.delay", side_effect=ConnectionRefusedError):
+            answers = [
+                self._ask(name)[0]["data"]["resetPassword"] for name in (self.user.username, "nobody_of_that_name")
+            ]
+
+        self.assertFalse(answers[0]["success"])
+        self.assertEqual(answers[0], answers[1])
+
+    def test_the_worker_sends_the_mail_and_keeps_the_limit(self):
+        for _ in range(5):
+            send_password_reset_mail(self.user.username)
+        send_password_reset_mail("nobody_of_that_name")
+
+        self.assertEqual([message.to for message in mail.outbox], [[self.user.email]] * 3)
+
+    def test_the_worker_gives_the_count_back_and_fails_when_no_mail_leaves(self):
         with failing_server():
-            answers = [self._answer(user.username)["data"]["resetPassword"] for _ in range(5)]
+            for _ in range(4):
+                with self.assertRaises(ConnectionRefusedError):
+                    send_password_reset_mail(self.user.username)
+        for _ in range(4):
+            send_password_reset_mail(self.user.username)
 
-        self.assertEqual([answer["success"] for answer in answers], [False] * 5)
+        self.assertEqual(len(mail.outbox), 3)
+
+
+class ResetMailCountCacheTest(TestCase):
+    """The count is kept where the project keeps its rate limits."""
+
+    MEMORY = "django.core.cache.backends.locmem.LocMemCache"
+
+    def test_the_count_survives_a_full_default_cache(self):
+        caches_of_the_project = {
+            "default": {"BACKEND": self.MEMORY, "LOCATION": "reset-default", "OPTIONS": {"MAX_ENTRIES": 10}},
+            "ratelimit": {"BACKEND": self.MEMORY, "LOCATION": "reset-limits"},
+        }
+        user = account("reset_count")
+
+        with override_settings(CACHES=caches_of_the_project, RATELIMIT_USE_CACHE="ratelimit"):
+            caches["ratelimit"].clear()
+            for round_of_requests in range(3):
+                for _ in range(3):
+                    request_reset(user.username)
+                for entry in range(50):
+                    caches["default"].set(f"{round_of_requests}-{entry}", entry)
+
+        self.assertEqual(len(mail.outbox), 3)

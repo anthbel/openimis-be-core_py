@@ -6,9 +6,9 @@ from gettext import gettext as _
 from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.tokens import default_token_generator
-from django.core.cache import cache
+from django.core.cache import caches
 from django.core.exceptions import ValidationError
-from django.core.mail import send_mail, BadHeaderError
+from django.core.mail import send_mail
 from django.middleware.csrf import rotate_token
 from django.template import loader
 from django.utils.http import urlencode
@@ -378,13 +378,18 @@ def check_user_unique_email(user_email):
 PASSWORD_RESET_MAILS_PER_HOUR = 3
 
 
+def _rate_limit_cache():
+    return caches[getattr(settings, "RATELIMIT_USE_CACHE", "default")]
+
+
 def _count_password_reset_mail(user):
-    """Counts a reset mail against the account before it is sent, in the Django cache.
+    """Counts a reset mail against the account before it is sent, in the cache of the rate limits.
 
     Returns the key holding the count, or None when the hour's number is used up.
     A mail that is not sent is taken off the count with `_uncount_password_reset_mail`.
     """
     key = f"core.password_reset_mail:{user.pk}:{int(time.time()) // 3600}"
+    cache = _rate_limit_cache()
     cache.add(key, 0, 3600)
     with suppress(ValueError):  # a cache that keeps nothing holds no count
         if cache.incr(key) > PASSWORD_RESET_MAILS_PER_HOUR:
@@ -395,7 +400,7 @@ def _count_password_reset_mail(user):
 
 def _uncount_password_reset_mail(key):
     with suppress(ValueError):
-        cache.decr(key)
+        _rate_limit_cache().decr(key)
 
 
 def _password_reset_mail_sender():
@@ -448,9 +453,7 @@ def reset_user_password(request, username):
         # The log records the user and the sending; the link is in the message only.
         logger.info("Password reset message sent to user %s", user)
         return email_to_send
-    except BadHeaderError:
+    except Exception as exc:
         _uncount_password_reset_mail(count_key)
-        return ValueError("Invalid header found.")
-    except Exception:
-        _uncount_password_reset_mail(count_key)
+        logger.error("Password reset mail not sent to user %s: %s", user, type(exc).__name__)
         raise

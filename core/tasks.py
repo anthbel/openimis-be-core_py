@@ -4,6 +4,7 @@ import logging
 
 from celery import shared_task
 from core.models import MutationLog, Language
+from core.services import reset_user_password
 from core.utils import set_current_user
 from django.db import transaction
 from django.utils import translation
@@ -65,6 +66,15 @@ def openimis_mutation_async(mutation_id, module, class_name):
             mutation.safe_mark_as_failed(str(exc))
         logger.warning(f"Exception while processing mutation id {mutation_id}", exc_info=True)
         raise exc
+
+
+@shared_task
+def send_password_reset_mail(username):
+    """
+    Sends the password reset mail of the account a user name or an address names, if there is one.
+    A failure is told to the log only: whoever asked has been answered before the account is read.
+    """
+    reset_user_password(None, username)
 
 
 @shared_task(name="sample_batch")

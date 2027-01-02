@@ -30,14 +30,13 @@ from core.services import (
     create_or_update_claim_admin,
     change_user_password,
     keep_signed_in,
-    reset_user_password,
     set_user_password,
     user_authentication,
     wait_for_mutation,
 )
 from core.mutation_log_content import tracking_content
 from core.mutation_log_secrets import contains_secret, scrub_secrets
-from core.tasks import openimis_mutation_async
+from core.tasks import openimis_mutation_async, send_password_reset_mail
 from core import prefix_filterset
 from core.gql import ScopedQuerysetMixin
 from core.data_masking import anonymize_gql, masks_any_field, may_see_masked_data, orders_by_masked_field
@@ -2382,15 +2381,21 @@ class ResetPasswordMutation(graphene.relay.ClientIDMutation):
 
     @classmethod
     def mutate_and_get_payload(cls, root, info, username, **input):
+        # The worker reads the account, so the answer and its time say nothing of it. A failure is
+        # answered only when the queue is out of reach, for every account alike.
         try:
-            reset_user_password(info.context, username)
-            return ResetPasswordMutation(success=True)
+            if core.async_mutations:
+                send_password_reset_mail.delay(username)
+            else:
+                send_password_reset_mail(username)
         except Exception as exc:
             logger.exception(exc)
-            return ResetPasswordMutation(
-                success=False,
-                error=gettext_lazy("Failed to reset password."),
-            )
+            if core.async_mutations:
+                return ResetPasswordMutation(
+                    success=False,
+                    error=gettext_lazy("Failed to reset password."),
+                )
+        return ResetPasswordMutation(success=True)
 
 
 class SetPasswordMutation(graphene.relay.ClientIDMutation):
