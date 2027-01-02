@@ -19,7 +19,7 @@ def on_token_issued(sender, request, user, **kwargs):
     # Store the date on which the user got the auth token
     if user.i_user:
         user.i_user.last_login = timezone.now()
-        user.i_user.save()
+        user.i_user.save(update_fields=["last_login", "version"])
 
 
 def jwt_encode_user_key(payload, context=None):
@@ -52,9 +52,10 @@ def jwt_decode_user_key(token, context=None):
         issuer=jwt_settings.JWT_ISSUER,
         algorithms=[jwt_settings.JWT_ALGORITHM],
     )
-    return jwt.decode(
+    user_key = get_user_key(not_validated)
+    payload = jwt.decode(
         token,
-        get_jwt_key(encode=False, payload=not_validated),
+        user_key or get_jwt_key(encode=False),
         options={
             "verify_exp": jwt_settings.JWT_VERIFY_EXPIRATION,
             "verify_aud": jwt_settings.JWT_AUDIENCE is not None,
@@ -65,6 +66,12 @@ def jwt_decode_user_key(token, context=None):
         issuer=jwt_settings.JWT_ISSUER,
         algorithms=[jwt_settings.JWT_ALGORITHM],
     )
+    if context is not None:
+        # A token this request renews is signed with the key its former token was checked with.
+        context.checked_user_keys = {
+            **getattr(context, "checked_user_keys", {}), payload.get("username"): user_key,
+        }
+    return payload
 
 
 def get_jwt_key(encode=True, context=None, payload=None):
@@ -86,13 +93,16 @@ def get_jwt_key(encode=True, context=None, payload=None):
 def get_user_key(payload, context=None):
     """The key of the user a token names, None when the shared key signs that user's tokens.
 
-    It changes with the user's password: a token issued before a password change is refused.
+    With a request, it is the key that request has read, whatever is stored since.
     """
     username = payload.get("username")
     if not username:
         return None
     user = getattr(context, "user", None)
     if getattr(user, "username", None) != username:
+        checked = getattr(context, "checked_user_keys", None)
+        if checked and username in checked:
+            return checked[username]
         user_class = apps.get_model("core", "User")
         # no .only() here: it clones the queryset and drops the result cache
         # that CachedManager.filter() just populated, forcing a round trip
@@ -100,8 +110,11 @@ def get_user_key(payload, context=None):
             username=username,
             *user_class.filter_validity()
         ).first()
-    if user is None:
-        return None
+    return None if user is None else key_of(user)
+
+
+def key_of(user):
+    """The key that signs one user's tokens. It changes with the password, so an earlier token is refused."""
     if user.i_user:
         return user.i_user.private_key
     if user.t_user:

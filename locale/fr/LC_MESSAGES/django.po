@@ -52,3 +52,6 @@ msgstr "Administrateur de schéma"
 
 msgid "Task Triage"
 msgstr "Triage des tâches"
+
+msgid "core.user.password_changed_meanwhile"
+msgstr "Le mot de passe a été modifié entre-temps"

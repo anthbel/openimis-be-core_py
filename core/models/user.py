@@ -4,6 +4,7 @@ import sys
 import uuid
 from datetime import timedelta, datetime as py_datetime
 from cached_property import cached_property
+from dirtyfields import DirtyFieldsMixin
 from core.cache_control import (
     get_claim_admin_flag,
     get_officer_flag,
@@ -20,15 +21,16 @@ from django.contrib.auth.models import (
     PermissionsMixin,
     Group,
 )
-from django.core.exceptions import ObjectDoesNotExist
-from django.db import models
+from django.core.exceptions import ObjectDoesNotExist, PermissionDenied
+from django.db import models, transaction
 from django.utils.crypto import salted_hmac
+from django.utils.translation import gettext
 from graphql import ResolveInfo
 import core
 from hashlib import sha256
 from secrets import token_hex
 from django.contrib.auth.password_validation import validate_password
-from ..utils import CachedManager
+from ..utils import CachedManager, CachedModelMixin
 from .base import ExtendableModel, Language, UUIDModel
 from .row_security import ParentScope
 from .versioned_model import VersionedModel
@@ -122,7 +124,60 @@ class UserManager(BaseUserManager, CachedManager):
         return super().get_queryset().prefetch_related("i_user")
 
 
-class TechnicalUser(AbstractBaseUser):
+class PasswordChangedMeanwhile(PermissionDenied):
+    """The stored password is not the one this request has read."""
+
+    def __init__(self):
+        super().__init__(gettext("core.user.password_changed_meanwhile"))
+
+
+class StoredPasswordMixin:
+    """An account read before a password change does not undo it when it is saved.
+
+    A new password is saved over the one the account was read with, and over no other.
+    A save without a new password leaves the password columns out. DirtyFieldsMixin
+    keeps the values read.
+    """
+
+    PASSWORD_FIELDS = frozenset({"password", "private_key"})
+
+    def save(self, *args, update_fields=None, **kwargs):
+        if self._state.adding:
+            return super().save(*args, update_fields=update_fields, **kwargs)
+        changed = self.PASSWORD_FIELDS & self.get_dirty_fields().keys()
+        if changed and (update_fields is None or changed & set(update_fields)):
+            with transaction.atomic():
+                row = type(self)._base_manager.select_for_update().filter(pk=self.pk)
+                if row.values_list("password", flat=True).first() != self.password_read:
+                    raise PasswordChangedMeanwhile()
+                return super().save(*args, update_fields=update_fields, **kwargs)
+        if update_fields is None:
+            left_out = self.PASSWORD_FIELDS | self.get_deferred_fields()
+            update_fields = [
+                field.name for field in self._meta.concrete_fields
+                if not field.primary_key and field.attname not in left_out
+            ]
+        result = super().save(*args, update_fields=update_fields, **kwargs)
+        if isinstance(self, CachedModelMixin):
+            # this object may hold a former password
+            self.delete_cache()
+        return result
+
+    @property
+    def password_read(self):
+        """The stored password at the moment this object was read or last saved."""
+        return self.get_dirty_fields().get("password", self.password)
+
+    def check_password_known_to(self, caller):
+        """Refuse a caller whose request was accepted with a former password of this account."""
+        own = caller._u
+        if type(own) is type(self) and own.pk == self.pk and own.password_read != self.password_read:
+            raise PasswordChangedMeanwhile()
+
+
+class TechnicalUser(StoredPasswordMixin, DirtyFieldsMixin, AbstractBaseUser):
+    FIELDS_TO_CHECK = ["password"]
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     username = models.CharField(max_length=50, unique=True)
     email = models.EmailField(blank=True, null=True)
@@ -174,6 +229,14 @@ class TechnicalUser(AbstractBaseUser):
     def save(self, *args, **kwargs):
         super().save(*args, **kwargs)
         self._bind_User()
+
+    def check_password(self, raw_password):
+        try:
+            return super().check_password(raw_password)
+        except PasswordChangedMeanwhile:
+            # Django renews an older hash here, and another request has written the password first.
+            self.refresh_from_db(fields=["password"])
+            return super().check_password(raw_password)
 
     class Meta:
         managed = True
@@ -249,7 +312,7 @@ class RoleRight(VersionedModel):
         db_table = "tblRoleRight"
 
 
-class InteractiveUser(OpenIMISMigrationModel):
+class InteractiveUser(StoredPasswordMixin, OpenIMISMigrationModel):
     UNIQUE_FIELDS = {"pk", "uuid", "id", "login_name"}
     USE_CACHE = not getattr(settings, "IS_TESTING", False)
     # id = models.AutoField(db_column="UserID", primary_key=True)
@@ -989,6 +1052,8 @@ class User(UUIDModel, OpenIMISHistoryMixin, PermissionsMixin):
             try:
                 self.i_user.save()
                 sub_object_saved = True
+            except PasswordChangedMeanwhile:
+                raise
             except Exception as e:
                 logger.debug(f"cannot save i_user: {e}")
         if self.officer:
@@ -1007,6 +1072,8 @@ class User(UUIDModel, OpenIMISHistoryMixin, PermissionsMixin):
             try:
                 self.t_user.save()
                 sub_object_saved = True
+            except PasswordChangedMeanwhile:
+                raise
             except Exception as e:
                 logger.debug(f"cannot save t_user {e}")
         if sub_object_saved:
