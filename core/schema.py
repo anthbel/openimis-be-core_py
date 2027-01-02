@@ -98,7 +98,6 @@ from core.utils import (  # noqa: 401
     collect_all_gql_permissions,
     filter_validity
 )
-from core.cache_control import invalidate_role_rights
 from core.models import (
     ModuleConfiguration,
     FieldControl,
@@ -116,6 +115,8 @@ from core.services.roleServices import (
     check_account_manageable,
     check_rights_grantable,
     check_role_unique_name,
+    rights_taken_out_by_administrators,
+    set_role_rights,
 )
 from core.services.userServices import check_user_unique_email
 from core.validation.obligatoryFieldValidation import (
@@ -1622,39 +1623,13 @@ def update_or_create_role(data, user):
     rights_id = data.pop("rights_id") if "rights_id" in data else None
     if role_uuid:
         role = Role.objects.get(*Role.filter_validity(), uuid=role_uuid)
-        check_rights_grantable(user, rights_id or [], role)
+        # an administrator puts back what an administrator took out of this role
+        check_rights_grantable(user, set(rights_id or []) - rights_taken_out_by_administrators(role), role)
         role.save_history()
         [setattr(role, k, v) for k, v in data.items()]
         role.save()
         if rights_id is not None:
-            # reset all role rights assigned to the chosen role
-            import datetime
-
-            now = datetime.datetime.now()
-            role_rights_currently_assigned = RoleRight.objects.filter(role_id=role.id)
-            role_rights_currently_assigned.update(validity_to=now)
-            role_rights_currently_assigned = role_rights_currently_assigned.values_list(
-                "right_id", flat=True
-            )
-            for right_id in rights_id:
-                if right_id not in role_rights_currently_assigned:
-                    # create role right because it is a new role right
-                    RoleRight.objects.create(
-                        role_id=role.id,
-                        right_id=right_id,
-                        audit_user_id=role.audit_user_id,
-                        validity_from=now,
-                    )
-                else:
-                    # set date valid to - None
-                    role_right = RoleRight.objects.get(
-                        Q(role_id=role.id, right_id=right_id)
-                    )
-                    role_right.validity_to = None
-                    role_right.save()
-            # the rights above were expired with a queryset update, which fires
-            # no signal: invalidate once the new set is in place
-            invalidate_role_rights(role.id)
+            set_role_rights(role, rights_id, user)
     else:
         check_rights_grantable(user, rights_id or [])
         role = Role.objects.create(**data)

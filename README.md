@@ -60,12 +60,16 @@ These rules hold for `createUser`, `updateUser`, `changePassword`, `createRole`,
 | Caller | Accounts they change | Roles they give | Rights they add to a role |
 | --- | --- | --- | --- |
 | Superuser | all | all | all |
-| Users and roles update rights | all but superusers and technical accounts | all that are not deleted | those they hold, those another role has |
+| Users and roles update rights | all but superusers and technical accounts | all that are not deleted | those they hold, those another role has, and in `updateRole` those an administrator took out of that role last |
 | Users update right only | those whose rights they all hold, never a superuser or a technical account | those whose rights they all hold | |
 
 An account keeps the roles, and a role the rights, that it has already. `createUser` changes an existing account only
 for a caller who may update it. A copy of a role gets the rights the role has at that moment. In the administration
 site, technical accounts are managed by superusers.
+
+`updateRole` records who takes a right out of a role: the row of the right is closed with equal validity dates and the
+audit user of the caller. A removal by a superuser, or one whose closed row names nobody, does not count as made by an
+administrator. A refusal names each right by its module and permission, as the role screen does, with its number.
 
 `python manage.py createsuperuser`, run on the server, creates a superuser when none can sign in.
 

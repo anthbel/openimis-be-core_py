@@ -1,5 +1,6 @@
 """Whose account a user may change, which roles they may give, and which rights they may put in a role."""
 
+from datetime import datetime
 from types import SimpleNamespace
 
 from django.contrib.admin.sites import AdminSite
@@ -43,6 +44,7 @@ ACCOUNT_REFUSED = (
 )
 ROLE_REFUSED = "One of these roles is deleted or has rights you cannot give: you cannot give it to a user"
 RIGHTS_REFUSED = "You cannot give these rights to a role: "
+CLOSED = datetime(2026, 5, 4, 10)
 
 
 def right(name):
@@ -329,6 +331,82 @@ class RoleRightsTest(AccountAuthorityTestCase):
         self.assertIsNone(self.save_role(self.root, self.small_role, wanted))
 
         self.assertEqual(self.rights_of(self.small_role), wanted)
+
+    def field_rights_with_one_no_other_role_has(self):
+        RoleRight.objects.create(role=self.field_role, right_id=right(UNUSED), audit_user_id=-1)
+        return self.rights_of(self.field_role)
+
+    def test_a_right_an_administrator_took_out_of_a_role_can_be_put_back(self):
+        whole = self.field_rights_with_one_no_other_role_has()
+        rest = whole - {right(UNUSED)}
+        self.assertIsNone(self.save_role(self.admin, self.field_role, rest))
+        for caller in (self.root, self.admin):
+            self.assertIsNone(self.save_role(caller, self.field_role, rest, name=f"auth_{caller.username}"))
+        self.assertEqual(self.rights_of(self.field_role), rest)
+
+        self.assertIsNone(self.save_role(self.admin, self.field_role, whole))
+
+        self.assertEqual(self.rights_of(self.field_role), whole)
+        self.assertEqual(RoleRight.objects.filter(
+            role=self.field_role, right_id=right(UNUSED), legacy_id__isnull=True).count(), 1)
+
+    def test_a_right_a_superuser_took_out_of_a_role_is_put_back_by_a_superuser(self):
+        whole = self.field_rights_with_one_no_other_role_has()
+        rest = whole - {right(UNUSED)}
+        for caller, rights in ((self.admin, rest), (self.admin, whole), (self.root, rest), (self.admin, rest)):
+            self.assertIsNone(self.save_role(caller, self.field_role, rights))
+
+        self.assert_refused(self.save_role(self.admin, self.field_role, whole), RIGHTS_REFUSED)
+        self.assertEqual(self.rights_of(self.field_role), rest)
+
+        self.assertIsNone(self.save_role(self.root, self.field_role, whole))
+        self.assertEqual(self.rights_of(self.field_role), whole)
+
+    def test_the_last_removal_counts_when_a_right_has_several_rows(self):
+        whole = self.field_rights_with_one_no_other_role_has()
+        rest = whole - {right(UNUSED)}
+        self.assertIsNone(self.save_role(self.admin, self.field_role, rest))
+        RoleRight.objects.create(role=self.field_role, right_id=right(UNUSED))
+        self.assertIsNone(self.save_role(self.root, self.field_role, rest))
+
+        self.assert_refused(self.save_role(self.admin, self.field_role, whole), RIGHTS_REFUSED)
+
+    def test_a_right_taken_out_by_somebody_unknown_is_not_put_back_by_an_administrator(self):
+        whole = self.field_rights_with_one_no_other_role_has()
+        closed = RoleRight.objects.filter(role=self.field_role, right_id=right(UNUSED))
+        for how in (
+            {"validity_to": datetime.now(), "audit_user_id": self.admin.i_user_id},
+            {"validity_from": CLOSED, "validity_to": CLOSED, "audit_user_id": None},
+            {"validity_from": CLOSED, "validity_to": CLOSED, "audit_user_id": -1},
+        ):
+            with self.subTest(how=how):
+                closed.update(**how)
+                self.assert_refused(self.save_role(self.admin, self.field_role, whole), RIGHTS_REFUSED)
+
+    def test_the_closed_row_of_a_right_tells_who_took_it_out_and_its_history_who_gave_it(self):
+        self.field_rights_with_one_no_other_role_has()
+        role_right = RoleRight.objects.get(role=self.field_role, right_id=right(UNUSED))
+        given = {"validity_from": role_right.validity_from, "audit_user_id": role_right.audit_user_id}
+        rest = self.rights_of(self.field_role) - {role_right.right_id}
+        self.assertIsNone(self.save_role(self.admin, self.field_role, rest))
+        columns = ("validity_from", "validity_to", "audit_user_id")
+        closed = RoleRight.objects.filter(pk=role_right.pk).values(*columns).get()
+        self.assertEqual(closed["audit_user_id"], self.admin.i_user_id)
+        self.assertIsNotNone(closed["validity_to"])
+
+        self.assertIsNone(self.save_role(self.root, self.field_role, rest, name="auth_fld2"))
+
+        self.assertEqual(RoleRight.objects.filter(pk=role_right.pk).values(*columns).get(), closed)
+        history = RoleRight.objects.filter(legacy_id=role_right.pk).values(*given).get()
+        self.assertEqual(history, given)
+
+    def test_a_refusal_names_the_rights(self):
+        unknown = 999999
+        errors = self.save_role(
+            self.admin, self.small_role, self.rights_of(self.small_role) | {right(UNUSED), unknown})
+
+        self.assert_refused(
+            errors, RIGHTS_REFUSED + f"Core | Query Enable Viewing Masked Data ({right(UNUSED)}), {unknown}")
 
 
 class OtherInterfacesTest(AccountAuthorityTestCase):

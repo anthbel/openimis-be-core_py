@@ -1,9 +1,12 @@
+from datetime import datetime
+
 from django.core.exceptions import PermissionDenied
 from django.db.models import Q
 from django.utils.translation import gettext as _
 
 from core.apps import CoreConfig
 from core.models import Role, RoleRight, User, UserRole
+from core.utils import collect_all_gql_permissions
 
 
 def check_role_unique_name(name, uuid=None):
@@ -71,6 +74,59 @@ def check_roles_grantable(caller, role_ids, i_user=None):
         )
 
 
+def set_role_rights(role, rights, caller):
+    """Give `role` the `rights` and no other.
+
+    A right taken out leaves a closed row whose dates are equal and whose audit user is `caller`; its history row keeps
+    the period and who gave it. Later calls leave closed rows as they are, unless the right is given again.
+    """
+    rows = RoleRight.objects.filter(role=role)
+    held = rows.filter(*RoleRight.filter_validity())
+    given = set(rights) - set(held.values_list("right_id", flat=True))
+    for role_right in held.exclude(right_id__in=rights):
+        role_right.save_history()
+        role_right.validity_from = role_right.validity_to = datetime.now()
+        role_right.audit_user_id = caller.id_for_audit
+        role_right.save()
+    for right_id in given:
+        closed = rows.filter(right_id=right_id, legacy_id__isnull=True).order_by("validity_to", "id").last()
+        role_right = closed or RoleRight(role=role, right_id=right_id)
+        role_right.validity_from, role_right.validity_to = datetime.now(), None
+        role_right.audit_user_id = caller.id_for_audit
+        role_right.save()
+
+
+def rights_taken_out_by_administrators(role):
+    """The rights that somebody who is not a superuser took out of `role` last.
+
+    Only the closed rows `set_role_rights` leaves tell who did it. Another closed row, or one without a known
+    interactive user, does not count.
+    """
+    closed = RoleRight.objects.filter(role=role, legacy_id__isnull=True, validity_to__isnull=False)
+    last = {role_right.right_id: role_right for role_right in closed.order_by("validity_to", "id")}
+    accounts = User.objects.filter(i_user_id__in={role_right.audit_user_id for role_right in last.values()})
+    administrators = (
+        set(accounts.values_list("i_user_id", flat=True))
+        - set(accounts.filter(is_superuser=True).values_list("i_user_id", flat=True))
+    )
+    return {
+        right_id for right_id, role_right in last.items()
+        if role_right.validity_from == role_right.validity_to and role_right.audit_user_id in administrators
+    }
+
+
+def _right_names():
+    """The names of each right, built from the same module and permission names as those of the role screen."""
+    names = {}
+    for module, permissions in collect_all_gql_permissions().items():
+        for permission, rights in permissions.items():
+            words = [word for word in permission.split("_") if word not in ("gql", "mutation", "perms")]
+            name = f"{module.replace('_', ' ').title()} | {' '.join(words).title()}"
+            for right in rights:
+                names.setdefault(int(right), []).append(name)
+    return names
+
+
 def check_rights_grantable(caller, rights, role=None):
     """Refuse `caller` to put in `role`, None for a new one, a right that they cannot hand out.
 
@@ -85,7 +141,9 @@ def check_rights_grantable(caller, rights, role=None):
     if added and _administers_roles(caller):
         added -= rights_of_roles(validity_to__isnull=True)
     if added:
+        names = _right_names()
         raise PermissionDenied(
-            _("You cannot give these rights to a role: %(rights)s")
-            % {"rights": ", ".join(str(right) for right in sorted(added))}
+            _("You cannot give these rights to a role: %(rights)s") % {"rights": ", ".join(
+                f"{' / '.join(names[right])} ({right})" if right in names else str(right) for right in sorted(added)
+            )}
         )
