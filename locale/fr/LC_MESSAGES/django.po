@@ -55,3 +55,13 @@ msgstr "Triage des tâches"
 
 msgid "core.user.account_changed_meanwhile"
 msgstr "Le compte a été modifié entre-temps"
+
+msgid "This account is a superuser or a technical account, or has rights you cannot give: you cannot change it"
+msgstr "Ce compte est un super-utilisateur ou un compte technique, ou il a des droits que vous ne pouvez pas donner : vous ne pouvez pas le modifier"
+
+msgid "One of these roles is deleted or has rights you cannot give: you cannot give it to a user"
+msgstr "Un de ces rôles est supprimé ou contient des droits que vous ne pouvez pas donner : vous ne pouvez pas l'attribuer"
+
+#, python-format
+msgid "You cannot give these rights to a role: %(rights)s"
+msgstr "Vous ne pouvez pas donner ces droits à un rôle : %(rights)s"

@@ -35,18 +35,47 @@ None
 * modules_permissions
 * languages
 
+A caller who is not signed in gets HTTP 401 with the code `UNAUTHENTICATED` from every query that asks for a right or for
+a signed-in user, lists included. The module configurations, the length constraints and the password policy are public:
+the front end reads them before the sign-in. `user` and the obligatory fields answer null.
+
 A lookup by node id (`node(id)`) needs the right its list query checks: the user right for a user, the role right for a
 role or a role right, the officer and claim administrator rights for theirs. A caller reads their own record (user,
 officer, claim administrator) and their own mutation logs without it.
 
-A relation that lists interactive users, such as the users of a language, gives a caller without the user right their
-own record only.
+A relation that lists interactive users or role assignments, such as the users of a language or of a role, gives a
+caller without the user right their own record only.
+
+A record names its author or its actor with a user (`userCreated`, `userUpdated`, `user`). Whoever reads the record
+reads `id`, `version`, `username`, `lastName` and `otherNames` there; the other fields of the account (e-mail, phone,
+interactive user, officer, claim administrator, health facility, rights, superuser flag, user types, mutations) need the
+user right, or are the caller's own.
 
 ## GraphQL Mutations
 * createRole
 * updateRole
 * deleteRole
 * duplicateRole
+
+### Whose account a user changes, and what they give
+These rules hold for `createUser`, `updateUser`, `changePassword`, `createRole`, `updateRole`, `duplicateRole` and the
+`users` REST interface (`core.services.roleServices`).
+
+| Caller | Accounts they change | Roles they give | Rights they add to a role |
+| --- | --- | --- | --- |
+| Superuser | all | all | all |
+| Users and roles update rights | all but superusers and technical accounts | all that are not deleted | those they hold, those another role has, and in `updateRole` those an administrator took out of that role last |
+| Users update right only | those whose rights they all hold, never a superuser or a technical account | those whose rights they all hold | |
+
+An account keeps the roles, and a role the rights, that it has already. `createUser` changes an existing account only
+for a caller who may update it. A copy of a role gets the rights the role has at that moment. In the administration
+site, technical accounts are managed by superusers.
+
+`updateRole` records who takes a right out of a role: the row of the right is closed with equal validity dates and the
+audit user of the caller. A removal by a superuser, or one whose closed row names nobody, does not count as made by an
+administrator. A refusal names each right by its module and permission, as the role screen does, with its number.
+
+`python manage.py createsuperuser`, run on the server, creates a superuser when none can sign in.
 
 ## Generic features
 
@@ -439,6 +468,7 @@ class IndividualConfig(AppConfig):
 * `anon_fields`: List of fields to be masked.
      - Fields within JSON structures should be referenced using dot notation.
      - Example: ['first_name', 'json_ext.beneficiary_data_source', 'json_ext.educated_level']
+     - A path that reaches a list masks each of its entries: 'json_ext.contacts.phone' masks the phone of every contact. A masked value that is a list is masked entry by entry.
 
 #### 5. Register masking in apps.py
 * Ensure the masking is applied by registration it in the apps.py file within the business module.
@@ -496,7 +526,8 @@ class BeneficiaryConnectionField(OrderedDjangoFilterConnectionField):
 A module that orders a list itself can call `OrderedDjangoFilterConnectionField.unmasked_order_by(info.context, queryset, order_by)`, or `core.data_masking.reads_masked_field(model, lookup)` for one lookup.
 
 ### Granting Authority to See Masked Data
-If someone wants to grant a role the authority to see masked data, follow these steps:
+If someone wants to grant a role the authority to see masked data, follow these steps. While no role has this permission,
+only a superuser, or a user who holds it, can add it.
 * Go to the openIMIS application.
 * Navigate to `Administration` -> `Roles Management`.
 * Select the role you want to grant the authority to see masked data.

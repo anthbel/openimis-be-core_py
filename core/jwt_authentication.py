@@ -1,5 +1,6 @@
 from rest_framework.authentication import BaseAuthentication
 from rest_framework.exceptions import Throttled
+from rest_framework.permissions import SAFE_METHODS
 from rest_framework import exceptions
 from graphql import GraphQLError
 from graphql_jwt.utils import get_credentials
@@ -7,6 +8,8 @@ from graphql_jwt.exceptions import JSONWebTokenError
 from graphql_jwt.backends import JSONWebTokenBackend as BaseJSONWebTokenBackend
 from graphql_jwt.shortcuts import get_user_by_token
 from core.apps import CoreConfig
+from core.csrf import require_own_page
+from core.gql_errors import CsrfTokenInvalid
 from core.jwt import key_of
 from core.utils import ImpersonationDenied, handle_impersonation, is_production_mode
 from django.conf import settings
@@ -45,12 +48,19 @@ class JWTAuthentication(BaseAuthentication):
                         and user.health_facility.contract_end_date > date.today()
                     ):
                         raise exceptions.AuthenticationFailed("HF_CONTRACT_INVALID")
+            self.enforce_csrf(request)
             # Sets the current/original user thread locals and applies the
             # X-Impersonate-User header when this instance allows it.
             return handle_impersonation(request, user), None
 
     def enforce_csrf(self, request):
-        return  # To not perform the csrf during checking auth header
+        """A change made with the token cookie comes from a page of this site. Reading asks for nothing."""
+        if request.method in SAFE_METHODS:
+            return
+        try:
+            require_own_page(request)
+        except CsrfTokenInvalid as exc:
+            raise exceptions.PermissionDenied(f"CSRF Failed: {exc}") from exc
 
     @staticmethod
     def check_rate_limit(request) -> None:

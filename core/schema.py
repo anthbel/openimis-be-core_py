@@ -24,20 +24,20 @@ from graphql_jwt.refresh_token.shortcuts import get_refresh_token
 from graphql_jwt.settings import jwt_settings
 import graphene_django_optimizer as gql_optimizer
 from core.services import (
+    accepts_password_reset,
     create_or_update_interactive_user,
     create_or_update_core_user,
     create_or_update_officer,
     create_or_update_claim_admin,
     change_user_password,
     keep_signed_in,
-    reset_user_password,
     set_user_password,
     user_authentication,
     wait_for_mutation,
 )
 from core.mutation_log_content import tracking_content
 from core.mutation_log_secrets import contains_secret, scrub_secrets
-from core.tasks import openimis_mutation_async
+from core.tasks import openimis_mutation_async, send_password_reset_mail
 from core import prefix_filterset
 from core.gql import ScopedQuerysetMixin
 from core.data_masking import anonymize_gql, masks_any_field, may_see_masked_data, orders_by_masked_field
@@ -49,7 +49,6 @@ from django.core.exceptions import ValidationError, PermissionDenied
 from core.gql_errors import (
     AuthenticationRequired,
     CodedGraphQLError,
-    CsrfTokenInvalid,
     LockedOut,
     safe_error_message,
 )
@@ -92,13 +91,14 @@ from core.gql_queries import (
     CustomFilterOptionGQLType,
     MaxLengthConstraintsGQLType,
     check_node_lookup,
+    check_signed_in,
 )
 from core.utils import (  # noqa: 401
     ExtendedConnection,
     collect_all_gql_permissions,
     filter_validity
 )
-from core.cache_control import invalidate_role_rights
+from core.csrf import check_csrf_token as _check_csrf_token, require_csrf_token, require_own_page
 from core.models import (
     ModuleConfiguration,
     FieldControl,
@@ -112,7 +112,13 @@ from core.models import (
     RoleRight,
     ClaimAdmin,
 )
-from core.services.roleServices import check_role_unique_name
+from core.services.roleServices import (
+    check_account_manageable,
+    check_rights_grantable,
+    check_role_unique_name,
+    rights_taken_out_by_administrators,
+    set_role_rights,
+)
 from core.services.userServices import check_user_unique_email
 from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
@@ -223,23 +229,6 @@ class ParsedJSONString(graphene.JSONString):
         return ParsedJSONString.parse_keys(
             graphene.JSONString.parse_value(value), to_snake_case
         )
-
-
-def _check_csrf_token(request):
-    user_agent = request.headers.get("User-Agent", "")
-    mode = str(getattr(settings, "MODE", "")).lower()
-    is_testing = getattr(settings, "IS_TESTING", False)
-    if not (mode == 'dev' or is_testing or any(
-        bypass in user_agent
-        for bypass in getattr(settings, "USER_AGENT_CSRF_BYPASS", [])
-    )):
-        # .get(), not [...]: a missing token is the common case (expired or
-        # fresh session) and used to surface as KeyError('csrftoken'), which
-        # told the client nothing and never matched the message below.
-        session_csrf = (getattr(request, "session", None) or {}).get("csrftoken")
-        request_csrf = request.META.get("HTTP_X_CSRFTOKEN")
-        if not session_csrf or not request_csrf or session_csrf != request_csrf:
-            raise CsrfTokenInvalid("CSRF token missing or incorrect.")
 
 
 class OpenIMISJSONEncoder(DjangoJSONEncoder):
@@ -1099,6 +1088,7 @@ class Query(graphene.ObjectType):
 
     def resolve_claim_admins(self, info, search=None, **kwargs):
         user = info.context.user
+        check_signed_in(user)
         if not user.has_perms(CoreConfig.gql_query_claim_administrator_perms):
             # Without the query right, a user is still allowed to see the claim
             # administrator they are themselves linked to: the frontend relies on
@@ -1130,6 +1120,7 @@ class Query(graphene.ObjectType):
         return ClaimAdmin.get_queryset(ClaimAdmin.objects.filter(*filters), user)
 
     def resolve_username_length(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_users_perms):
             raise PermissionDenied(_("unauthorized"))
         return CoreConfig.username_code_length
@@ -1144,12 +1135,14 @@ class Query(graphene.ObjectType):
         }
 
     def resolve_validate_role_name(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_roles_perms):
             raise PermissionDenied(_("unauthorized"))
         errors = check_role_unique_name(name=kwargs["role_name"])
         return False if errors else True
 
     def resolve_validate_username(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_users_perms):
             raise PermissionDenied(_("unauthorized"))
         if User.objects.filter(username=kwargs["username"]).exists():
@@ -1161,6 +1154,7 @@ class Query(graphene.ObjectType):
         return MaxLengthConstraintsGQLType()
 
     def resolve_validate_user_email(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_users_perms):
             raise PermissionDenied(_("unauthorized"))
         errors = check_user_unique_email(user_email=kwargs["user_email"])
@@ -1169,6 +1163,7 @@ class Query(graphene.ObjectType):
     def resolve_enrolment_officers(self, info, **kwargs):
         from .models import Officer
 
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(
             CoreConfig.gql_query_enrolment_officers_perms
         ):
@@ -1190,6 +1185,7 @@ class Query(graphene.ObjectType):
     def resolve_substitution_enrolment_officers(self, info, **kwargs):
         from .models import Officer
 
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(
             CoreConfig.gql_query_enrolment_officers_perms
         ):
@@ -1227,6 +1223,7 @@ class Query(graphene.ObjectType):
         )
 
     def resolve_interactiveUsers(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_users_perms):
             raise PermissionError("Unauthorized")
         filters = []
@@ -1285,12 +1282,11 @@ class Query(graphene.ObjectType):
         **kwargs,
     ):
         user = info.context.user
+        check_signed_in(user)
         if not user.has_perms(CoreConfig.gql_query_users_perms):
             # Without the query right, a user is still allowed to see their own
             # record: the frontend reads the logged-in user profile through this
             # query. Anything else stays unauthorized.
-            if user.is_anonymous or not getattr(user, "id", None):
-                raise PermissionError("Unauthorized")
             return User.objects.filter(id=user.id)
 
         user_filters = [Q(t_user__isnull=True)]
@@ -1425,6 +1421,7 @@ class Query(graphene.ObjectType):
         return user_query.filter(*user_filters).distinct()
 
     def resolve_role(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_roles_perms):
             raise PermissionError("Unauthorized")
         filters = []
@@ -1468,6 +1465,7 @@ class Query(graphene.ObjectType):
         return gql_optimizer.query(query.filter(*filters), info)
 
     def resolve_role_right(self, info, **kwargs):
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_roles_perms):
             raise PermissionError("Unauthorized")
         filters = []
@@ -1486,6 +1484,7 @@ class Query(graphene.ObjectType):
         """
         from core.apps import CoreConfig  # Import here to avoid circular imports
 
+        check_signed_in(info.context.user)
         if not info.context.user.has_perms(CoreConfig.gql_query_roles_perms):
             raise PermissionError("Unauthorized")
 
@@ -1510,9 +1509,7 @@ class Query(graphene.ObjectType):
         return ModulePermissionsListGQLType(module_perms_list=config)
 
     def resolve_custom_filters(self, info, **kwargs):
-        user = info.context.user
-        if type(user) is AnonymousUser or not user.id:
-            raise PermissionError("Unauthorized")
+        check_signed_in(info.context.user)
 
         module_name, object_type_name, uuid_of_object, additional_params = (
             Query._obtain_params_from_custom_filter_graphql_query(**kwargs)
@@ -1618,39 +1615,15 @@ def update_or_create_role(data, user):
     rights_id = data.pop("rights_id") if "rights_id" in data else None
     if role_uuid:
         role = Role.objects.get(*Role.filter_validity(), uuid=role_uuid)
+        # an administrator puts back what an administrator took out of this role
+        check_rights_grantable(user, set(rights_id or []) - rights_taken_out_by_administrators(role), role)
         role.save_history()
         [setattr(role, k, v) for k, v in data.items()]
         role.save()
         if rights_id is not None:
-            # reset all role rights assigned to the chosen role
-            import datetime
-
-            now = datetime.datetime.now()
-            role_rights_currently_assigned = RoleRight.objects.filter(role_id=role.id)
-            role_rights_currently_assigned.update(validity_to=now)
-            role_rights_currently_assigned = role_rights_currently_assigned.values_list(
-                "right_id", flat=True
-            )
-            for right_id in rights_id:
-                if right_id not in role_rights_currently_assigned:
-                    # create role right because it is a new role right
-                    RoleRight.objects.create(
-                        role_id=role.id,
-                        right_id=right_id,
-                        audit_user_id=role.audit_user_id,
-                        validity_from=now,
-                    )
-                else:
-                    # set date valid to - None
-                    role_right = RoleRight.objects.get(
-                        Q(role_id=role.id, right_id=right_id)
-                    )
-                    role_right.validity_to = None
-                    role_right.save()
-            # the rights above were expired with a queryset update, which fires
-            # no signal: invalidate once the new set is in place
-            invalidate_role_rights(role.id)
+            set_role_rights(role, rights_id, user)
     else:
+        check_rights_grantable(user, rights_id or [])
         role = Role.objects.create(**data)
         # create role rights for that role if they were passed to mutation
         if rights_id:
@@ -1686,6 +1659,7 @@ def duplicate_role(data, user):
     rights_id = data.pop("rights_id") if "rights_id" in data else None
     # get the current Role object to be duplicated
     role = Role.objects.get(*Role.filter_validity(), uuid=role_uuid)
+    check_rights_grantable(user, rights_id or [], role)
     # copy Role to be dupliacated
     import datetime
 
@@ -1717,7 +1691,7 @@ def duplicate_role(data, user):
                 }
             )
     else:
-        role_rights_currently_assigned = RoleRight.objects.filter(role_id=role.id)
+        role_rights_currently_assigned = RoleRight.objects.filter(*RoleRight.filter_validity(), role_id=role.id)
         [
             RoleRight.objects.create(
                 **{
@@ -2170,6 +2144,12 @@ def update_or_create_user(data, user):
     if is_superuser is not None and not user.is_superuser:
         raise PermissionDenied(_("mutation.user_is_superuser_not_grantable"))
     if user_uuid:
+        target = User.objects.get(id=user_uuid)
+    else:
+        target = User.objects.filter(username=data.get("username")).first()
+    if target:
+        check_account_manageable(user, user=target)
+    if user_uuid:
         is_self = uuid.UUID(str(user_uuid)) == uuid.UUID(str(user.id))
         # Self-demotion is guarded on the flag alone. There used to be a second
         # guard here, refusing the save when the incoming roles held none whose
@@ -2361,6 +2341,7 @@ class ChangePasswordMutation(graphene.relay.ClientIDMutation):
     def mutate_and_get_payload(
         cls, root, info, new_password, old_password=None, username=None, **input
     ):
+        require_csrf_token(info.context)
         try:
             user = info.context.user
             if type(user) is AnonymousUser or not user.id:
@@ -2398,15 +2379,22 @@ class ResetPasswordMutation(graphene.relay.ClientIDMutation):
 
     @classmethod
     def mutate_and_get_payload(cls, root, info, username, **input):
+        # The worker reads the account, so the answer and its time say nothing of it. A failure is
+        # answered only when the queue or the count is out of reach, for every account alike.
         try:
-            reset_user_password(info.context, username)
-            return ResetPasswordMutation(success=True)
+            if accepts_password_reset(info.context, username):
+                if core.async_mutations:
+                    send_password_reset_mail.delay(username)
+                else:
+                    send_password_reset_mail(username)
         except Exception as exc:
             logger.exception(exc)
-            return ResetPasswordMutation(
-                success=False,
-                error=gettext_lazy("Failed to reset password."),
-            )
+            if core.async_mutations:
+                return ResetPasswordMutation(
+                    success=False,
+                    error=gettext_lazy("Failed to reset password."),
+                )
+        return ResetPasswordMutation(success=True)
 
 
 class SetPasswordMutation(graphene.relay.ClientIDMutation):
@@ -2504,6 +2492,7 @@ class LogoutMutation(graphene.Mutation):
     @classmethod
     def mutate(cls, root, info):
         request = info.context
+        require_own_page(request)
 
         cls._revoke_refresh_token(request)
         cls._flush_django_session(request)
@@ -2555,6 +2544,43 @@ class LogoutMutation(graphene.Mutation):
         request.delete_refresh_token_cookie = True
 
 
+class RefreshTokenMutation(graphql_jwt.mutations.Refresh):
+    """Renews the token given as an argument, or the one of the cookie."""
+
+    class Meta:
+        name = "Refresh"
+
+    @classmethod
+    def mutate(cls, root, info, **kwargs):
+        if not any(kwargs.values()):
+            require_csrf_token(info.context)
+        return super().mutate(root, info, **kwargs)
+
+
+class OwnPageMixin:
+    """For the operations that take the session from a browser."""
+
+    @classmethod
+    def mutate(cls, root, info, **kwargs):
+        require_own_page(info.context)
+        return super().mutate(root, info, **kwargs)
+
+
+class RevokeTokenMutation(OwnPageMixin, graphql_jwt.mutations.Revoke):
+    class Meta:
+        name = "Revoke"
+
+
+class DeleteTokenCookieMutation(OwnPageMixin, graphql_jwt.DeleteJSONWebTokenCookie):
+    class Meta:
+        name = "DeleteJSONWebTokenCookie"
+
+
+class DeleteRefreshTokenCookieMutation(OwnPageMixin, graphql_jwt.DeleteRefreshTokenCookie):
+    class Meta:
+        name = "DeleteRefreshTokenCookie"
+
+
 class Mutation(graphene.ObjectType):
     create_role = CreateRoleMutation.Field()
     update_role = UpdateRoleMutation.Field()
@@ -2573,14 +2599,14 @@ class Mutation(graphene.ObjectType):
 
     token_auth = OpenimisObtainJSONWebToken.Field()
     verify_token = graphql_jwt.mutations.Verify.Field()
-    refresh_token = graphql_jwt.mutations.Refresh.Field()
-    revoke_token = graphql_jwt.mutations.Revoke.Field()
+    refresh_token = RefreshTokenMutation.Field()
+    revoke_token = RevokeTokenMutation.Field()
 
     # Kept for backward compatibility with older front ends. They only clear the
     # browser cookies; new callers must use `logout`, which also tears down the
     # server-side session.
-    delete_token_cookie = graphql_jwt.DeleteJSONWebTokenCookie.Field()
-    delete_refresh_token_cookie = graphql_jwt.DeleteRefreshTokenCookie.Field()
+    delete_token_cookie = DeleteTokenCookieMutation.Field()
+    delete_refresh_token_cookie = DeleteRefreshTokenCookieMutation.Field()
     logout = LogoutMutation.Field()
     get_csrf_token = GetCsrfTokenMutation.Field()
 

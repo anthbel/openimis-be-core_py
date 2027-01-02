@@ -2,23 +2,27 @@ import logging
 import time
 from contextlib import suppress
 from gettext import gettext as _
+from smtplib import SMTPDataError, SMTPRecipientsRefused
 
 from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.tokens import default_token_generator
-from django.core.cache import cache
+from django.core.cache import caches
 from django.core.exceptions import ValidationError
-from django.core.mail import send_mail, BadHeaderError
+from django.core.mail import send_mail
+from django.middleware.csrf import rotate_token
 from django.template import loader
 from django.utils.http import urlencode
 from core.cache_control import cache_delete, invalidate_user_rights
 from core.apps import CoreConfig
 from core.models.user import User, InteractiveUser, Officer, UserRole, UserManager
+from core.services.roleServices import check_account_manageable, check_roles_grantable
 from core.utils import get_original_user
 from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
 )
-from django.contrib.auth import SESSION_KEY, authenticate, login, logout, update_session_auth_hash
+from django.contrib.auth import SESSION_KEY, authenticate, login, update_session_auth_hash
+from django_ratelimit.core import get_usage
 from graphql_jwt.settings import jwt_settings
 from graphql_jwt.shortcuts import get_token
 from graphql_jwt.utils import get_http_authorization
@@ -57,6 +61,9 @@ def create_or_update_interactive_user(user_id, data, user_maker, connected):
         i_user = InteractiveUser.objects.filter(
             validity_to__isnull=True, login_name=data_subset["login_name"]
         ).first()
+    if i_user:
+        check_account_manageable(user_maker, i_user=i_user)
+    check_roles_grantable(user_maker, data.get("roles") or [], i_user)
     if i_user:
         if "password" in data:
             i_user.check_password_known_to(get_original_user() or user_maker)
@@ -281,6 +288,7 @@ def change_user_password(
         if not logged_user.has_perms(CoreConfig.gql_mutation_update_users_perms):
             raise AuthenticationFailed("unauthorized")
         user_to_update = User.objects.get(username=username_to_update)
+        check_account_manageable(logged_user, user=user_to_update)
     else:
         user_to_update = logged_user
         old_password_match = old_password and user_to_update.check_password(
@@ -330,6 +338,13 @@ def _try_auto_provision(username, password):
     return None
 
 
+def _drop_former_session(request):
+    """Ends the session the browser comes with, whoever it belongs to, and its CSRF secret."""
+    request.session.flush()
+    if "CSRF_COOKIE" in request.META:
+        rotate_token(request)
+
+
 def user_authentication(request, username, password):
     if not username or not password:
         raise ParseError(_("Missing username or password"))
@@ -342,6 +357,8 @@ def user_authentication(request, username, password):
         logger.debug(f"Authentication failed for username: {username}")
         raise AuthenticationFailed("INCORRECT_CREDENTIALS")
 
+    if hasattr(request, "session"):
+        _drop_former_session(request)
     if getattr(user, "is_staff", False) and hasattr(request, "session"):
         from django.conf import settings
         backend = next(
@@ -353,9 +370,6 @@ def user_authentication(request, username, password):
             settings.AUTHENTICATION_BACKENDS[-1],
         )
         login(request, user, backend=backend)
-    elif SESSION_KEY in getattr(request, "session", ()):
-        # Only staff users get a session here, so this one belongs to another user.
-        logout(request)
     return user
 
 
@@ -369,15 +383,51 @@ def check_user_unique_email(user_email):
 
 # Reset mails one account is sent in one clock hour.
 PASSWORD_RESET_MAILS_PER_HOUR = 3
+# Resets one caller may ask for. A project may count windows of two minutes or less in each process apart.
+PASSWORD_RESETS_PER_CALLER = "30/5m"
+# A mail that fails after this many seconds has waited for a silent server: no reset mail is tried during the pause.
+MAIL_SERVER_SILENCE = 3
+MAIL_SERVER_PAUSE = 180
+_MAIL_SERVER_PAUSED = "core.password_reset_mail:paused"
+# The server answered and refused this mail alone, however long it took: the mails of others go on, and the
+# mail stays counted against its account.
+_MAIL_REFUSED = (SMTPRecipientsRefused, SMTPDataError)
+
+
+def _rate_limit_cache():
+    return caches[getattr(settings, "RATELIMIT_USE_CACHE", "default")]
+
+
+def accepts_password_reset(request, username):
+    """Whether a reset is worth a look at the account: a name an account can have, from a caller within the limit.
+
+    Nothing here reads the account. Once a caller is over the limit, the other resets of the same
+    document are refused without a count.
+    """
+    if len(username) > InteractiveUser._meta.get_field("email").max_length:
+        return False
+    if getattr(request, "_password_resets_used_up", False):
+        return False
+    usage = get_usage(
+        request, group="core.password_reset", key=getattr(settings, "RATELIMIT_KEY", "ip"),
+        rate=PASSWORD_RESETS_PER_CALLER, increment=True,
+    )
+    if not usage or not usage["should_limit"]:
+        return True
+    request._password_resets_used_up = True
+    if usage["count"] == usage["limit"] + 1:
+        logger.warning("Password resets of one caller over %s: no mail for the next ones", PASSWORD_RESETS_PER_CALLER)
+    return False
 
 
 def _count_password_reset_mail(user):
-    """Counts a reset mail against the account before it is sent, in the Django cache.
+    """Counts a reset mail against the account before it is sent, in the cache of the rate limits.
 
     Returns the key holding the count, or None when the hour's number is used up.
-    A mail that is not sent is taken off the count with `_uncount_password_reset_mail`.
+    A mail that is not sent is taken off the count with `_uncount_password_reset_mail`, unless the server refused it.
     """
     key = f"core.password_reset_mail:{user.pk}:{int(time.time()) // 3600}"
+    cache = _rate_limit_cache()
     cache.add(key, 0, 3600)
     with suppress(ValueError):  # a cache that keeps nothing holds no count
         if cache.incr(key) > PASSWORD_RESET_MAILS_PER_HOUR:
@@ -388,7 +438,7 @@ def _count_password_reset_mail(user):
 
 def _uncount_password_reset_mail(key):
     with suppress(ValueError):
-        cache.decr(key)
+        _rate_limit_cache().decr(key)
 
 
 def _password_reset_mail_sender():
@@ -406,6 +456,10 @@ def reset_user_password(request, username):
     ).first()
     # we don't want to inform is a username was not found
     if not user:
+        return None
+
+    if _rate_limit_cache().get(_MAIL_SERVER_PAUSED):
+        logger.error("Password reset mail not sent to user %s: the mail server was silent a moment ago", user)
         return None
 
     count_key = _count_password_reset_mail(user)
@@ -431,19 +485,26 @@ def reset_user_password(request, username):
                 "user": user,
             },
         )
-        email_to_send = send_mail(
-            subject="[OpenIMIS] Reset Password",
-            message=message,
-            from_email=_password_reset_mail_sender(),
-            recipient_list=[user.email],
-            fail_silently=False,
-        )
+        started = time.monotonic()
+        try:
+            email_to_send = send_mail(
+                subject="[OpenIMIS] Reset Password",
+                message=message,
+                from_email=_password_reset_mail_sender(),
+                recipient_list=[user.email],
+                fail_silently=False,
+            )
+        except _MAIL_REFUSED:
+            raise
+        except Exception:
+            if time.monotonic() - started >= MAIL_SERVER_SILENCE:
+                _rate_limit_cache().set(_MAIL_SERVER_PAUSED, 1, MAIL_SERVER_PAUSE)
+            raise
         # The log records the user and the sending; the link is in the message only.
         logger.info("Password reset message sent to user %s", user)
         return email_to_send
-    except BadHeaderError:
-        _uncount_password_reset_mail(count_key)
-        return ValueError("Invalid header found.")
-    except Exception:
-        _uncount_password_reset_mail(count_key)
+    except Exception as exc:
+        if not isinstance(exc, _MAIL_REFUSED):
+            _uncount_password_reset_mail(count_key)
+        logger.error("Password reset mail not sent to user %s: %s", user, type(exc).__name__)
         raise

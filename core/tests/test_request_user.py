@@ -429,7 +429,7 @@ class PasswordChangeTest(RequestUserTestCase):
         browser = self.browser("admin_a", self.token("admin_a"))
         issued = self.post(browser, CSRF_TOKEN).json()["data"]["getCsrfToken"]["csrfToken"]
 
-        self.assertTrue(self.change_password(browser, old=PASSWORD))
+        self.assertTrue(self.change_password(browser, {"HTTP_X_CSRFTOKEN": issued}, old=PASSWORD))
 
         self.assertEqual("admin_a", self.saved_by(browser, {"HTTP_X_CSRFTOKEN": issued}))
 

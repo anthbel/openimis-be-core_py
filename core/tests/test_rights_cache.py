@@ -67,8 +67,6 @@ class RightsCacheInvalidationTest(TestCase):
 
         self.assertEqual([BASE_RIGHT_ID], self.i_user.rights)
 
-        # rights_id=[] expires the role rights with a queryset update, which
-        # fires no post_save: the mutation has to invalidate explicitly
         update_or_create_role(
             {"uuid": str(self.role.uuid), "name": self.role.name, "rights_id": []},
             self.user,

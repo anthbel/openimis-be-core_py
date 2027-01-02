@@ -12,6 +12,7 @@ from core.services.userServices import (
     change_user_password,
     keep_signed_in,
     set_user_password,
+    accepts_password_reset,
     reset_user_password,
     user_authentication,
 )

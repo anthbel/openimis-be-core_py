@@ -287,6 +287,16 @@ msgstr "The old password is incorrect"
 msgid "core.user.account_changed_meanwhile"
 msgstr "The account was changed in the meantime"
 
+msgid "This account is a superuser or a technical account, or has rights you cannot give: you cannot change it"
+msgstr ""
+
+msgid "One of these roles is deleted or has rights you cannot give: you cannot give it to a user"
+msgstr ""
+
+#, python-format
+msgid "You cannot give these rights to a role: %(rights)s"
+msgstr ""
+
 #: core/services/userServices.py:309
 msgid "Missing username or password"
 msgstr ""
