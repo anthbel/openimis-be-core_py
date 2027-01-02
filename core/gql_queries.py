@@ -17,6 +17,7 @@ from core.apps import CoreConfig
 from core.user_types import UserTypeEnum, get_user_types
 from django.utils.translation import gettext as _
 from django.core.exceptions import PermissionDenied
+from .gql_errors import AuthenticationRequired
 from .gql import MaxLengthConstraintsGQLType, build_max_length_constraints  # noqa: F401  (re-exported)
 from .utils import prefix_filterset
 from core.gql import ScopedQuerysetMixin
@@ -63,6 +64,26 @@ def check_linked_object_access(is_own_record, info):
         raise PermissionDenied(_("unauthorized"))
 
 
+def check_node_lookup(info, node_id, perms, own=None):
+    """
+    Gate a lookup by node id: the caller is signed in, then holds `perms`, the
+    right the list query of the type asks for. `own` names the attribute of the
+    user that holds the id of their own record, which needs no right.
+
+    Called from the type's get_node, which only the `node` field calls: a row
+    reached through a relation is given under the checks of the type the relation
+    starts from.
+    """
+    user = info.context.user
+    if user is None or user.is_anonymous or not getattr(user, "id", None):
+        raise AuthenticationRequired()
+    own_id = getattr(user, own, None) if own else None
+    if own_id is not None and str(own_id) == node_id:
+        return
+    if not user.has_perms(perms):
+        raise PermissionDenied(_("unauthorized"))
+
+
 class OfficerGQLType(DjangoObjectType):
     """
     This type corresponds to the Enrolment Officer but is a bit more generic than just Enrolment.
@@ -80,6 +101,11 @@ class OfficerGQLType(DjangoObjectType):
             "dob": ["exact"],
         }
         connection_class = ExtendedConnection
+
+    @classmethod
+    def get_node(cls, info, id):
+        check_node_lookup(info, id, CoreConfig.gql_query_enrolment_officers_perms, own="officer_id")
+        return super().get_node(info, id)
 
     @classmethod
     def get_queryset(cls, queryset, info):
@@ -104,6 +130,11 @@ class RoleGQLType(DjangoObjectType):
 
     def resolve_name(self, info):
         return _(self.name)
+
+    @classmethod
+    def get_node(cls, info, id):
+        check_node_lookup(info, id, CoreConfig.gql_query_roles_perms)
+        return super().get_node(info, id)
 
     @classmethod
     def get_queryset(cls, queryset, info):
@@ -135,6 +166,11 @@ class RoleRightGQLType(DjangoObjectType):
             **prefix_filterset("role__", RoleGQLType._meta.filter_fields),
         }
         connection_class = ExtendedConnection
+
+    @classmethod
+    def get_node(cls, info, id):
+        check_node_lookup(info, id, CoreConfig.gql_query_roles_perms)
+        return super().get_node(info, id)
 
     @classmethod
     def get_queryset(cls, queryset, info):
@@ -237,6 +273,11 @@ class InteractiveUserGQLType(DjangoObjectType):
         return value
 
     @classmethod
+    def get_node(cls, info, id):
+        check_node_lookup(info, id, CoreConfig.gql_query_users_perms, own="i_user_id")
+        return super().get_node(info, id)
+
+    @classmethod
     def get_queryset(cls, queryset, info):
         return InteractiveUser.get_queryset(queryset, info)
 
@@ -268,6 +309,11 @@ class UserGQLType(DjangoObjectType):
         }
         interfaces = (graphene.relay.Node,)
         connection_class = ExtendedConnection
+
+    @classmethod
+    def get_node(cls, info, id):
+        check_node_lookup(info, id, CoreConfig.gql_query_users_perms, own="id")
+        return super().get_node(info, id)
 
     @classmethod
     def get_queryset(cls, queryset, info):

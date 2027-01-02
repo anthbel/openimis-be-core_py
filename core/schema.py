@@ -90,6 +90,7 @@ from core.gql_queries import (
     ModulePermissionGQLType,
     CustomFilterOptionGQLType,
     MaxLengthConstraintsGQLType,
+    check_node_lookup,
 )
 from core.utils import (  # noqa: 401
     ExtendedConnection,
@@ -892,6 +893,13 @@ class MutationLogGQLType(DjangoObjectType):
         return self.status == MutationLog.SUCCESS
 
     @classmethod
+    def get_node(cls, info, id):
+        # The list query asks for no right: get_queryset decides whose logs the caller reads.
+        if not info.context.user.is_authenticated:
+            raise AuthenticationRequired()
+        return super().get_node(info, id)
+
+    @classmethod
     def get_queryset(cls, queryset, info):
         user = info.context.user
         if user.is_anonymous:
@@ -899,6 +907,19 @@ class MutationLogGQLType(DjangoObjectType):
         if user.is_superuser:
             return queryset
         return queryset.filter(user=user)
+
+
+def own_claim_admin_filter(user):
+    """
+    The claim administrator a user is linked to, or None. tblUsers.ClaimAdminId is
+    not always populated: InteractiveUser.is_claim_admin resolves the link by login
+    name instead, and so does this filter for such a user.
+    """
+    claim_admin_id = getattr(user, "claim_admin_id", None)
+    if claim_admin_id:
+        return Q(id=claim_admin_id)
+    login_name = getattr(user, "username", None)
+    return Q(code__iexact=login_name, has_login=True) if login_name else None
 
 
 class ClaimAdminGQLType(ScopedQuerysetMixin, DjangoObjectType):
@@ -919,6 +940,13 @@ class ClaimAdminGQLType(ScopedQuerysetMixin, DjangoObjectType):
             ),
         }
         connection_class = ExtendedConnection
+
+    @classmethod
+    def get_node(cls, info, id):
+        own = own_claim_admin_filter(info.context.user)
+        if own is None or not ClaimAdmin.objects.filter(own, id=id).exists():
+            check_node_lookup(info, id, CoreConfig.gql_query_claim_administrator_perms)
+        return super().get_node(info, id)
 
 
 class Query(graphene.ObjectType):
@@ -1074,17 +1102,9 @@ class Query(graphene.ObjectType):
             # Without the query right, a user is still allowed to see the claim
             # administrator they are themselves linked to: the frontend relies on
             # that entry to resolve the health facility of the logged-in user.
-            claim_admin_id = getattr(user, "claim_admin_id", None)
-            if claim_admin_id:
-                own_claim_admin = Q(id=claim_admin_id)
-            else:
-                # tblUsers.ClaimAdminId is not always populated: InteractiveUser
-                # .is_claim_admin resolves the link by login name instead, so fall
-                # back to the same lookup rather than denying a genuine claim admin.
-                login_name = getattr(user, "username", None)
-                if not login_name:
-                    raise PermissionDenied(_("unauthorized"))
-                own_claim_admin = Q(code__iexact=login_name, has_login=True)
+            own_claim_admin = own_claim_admin_filter(user)
+            if own_claim_admin is None:
+                raise PermissionDenied(_("unauthorized"))
             return ClaimAdmin.objects.filter(
                 *ClaimAdmin.filter_validity(**kwargs), own_claim_admin
             )

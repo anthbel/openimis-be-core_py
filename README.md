@@ -35,6 +35,10 @@ None
 * modules_permissions
 * languages
 
+A lookup by node id (`node(id)`) needs the right its list query checks: the user right for a user, the role right for a
+role or a role right, the officer and claim administrator rights for theirs. A caller reads their own record (user,
+officer, claim administrator) and their own mutation logs without it.
+
 ## GraphQL Mutations
 * createRole
 * updateRole
