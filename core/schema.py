@@ -1205,7 +1205,7 @@ class Query(graphene.ObjectType):
             )
         )
 
-    def resolve_interactive_users(self, info, **kwargs):
+    def resolve_interactiveUsers(self, info, **kwargs):
         if not info.context.user.has_perms(CoreConfig.gql_query_users_perms):
             raise PermissionError("Unauthorized")
         filters = []
@@ -1214,8 +1214,9 @@ class Query(graphene.ObjectType):
         client_mutation_id = kwargs.get("client_mutation_id", None)
         if client_mutation_id:
             wait_for_mutation(client_mutation_id)
+            # Mutations are recorded on the core User, not on its InteractiveUser.
             filters.append(
-                Q(mutations__mutation__client_mutation_id=client_mutation_id)
+                Q(user__mutations__mutation__client_mutation_id=client_mutation_id)
             )
 
         show_history = kwargs.get("show_history", False)

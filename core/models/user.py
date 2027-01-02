@@ -459,7 +459,7 @@ class InteractiveUser(OpenIMISMigrationModel):
     @classmethod
     def get_queryset(cls, queryset, user):
         if isinstance(user, ResolveInfo):
-            user = user.context.user.i_user
+            user = user.context.user
         if settings.ROW_SECURITY and user.is_anonymous:
             return queryset.filter(id=-1)
         return queryset
