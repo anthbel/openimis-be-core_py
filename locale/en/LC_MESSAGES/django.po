@@ -284,8 +284,8 @@ msgstr ""
 msgid "core.wrong_old_password"
 msgstr "The old password is incorrect"
 
-msgid "core.user.password_changed_meanwhile"
-msgstr "The password was changed in the meantime"
+msgid "core.user.account_changed_meanwhile"
+msgstr "The account was changed in the meantime"
 
 #: core/services/userServices.py:309
 msgid "Missing username or password"
