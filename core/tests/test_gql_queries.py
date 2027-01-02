@@ -2,7 +2,7 @@ import importlib
 import json
 import sys
 
-from django.test import TestCase, override_settings
+from django.test import TestCase
 from django.utils.translation import gettext
 from graphql_relay import to_global_id
 
@@ -93,7 +93,6 @@ class MaxLengthConstraintsTestCase(TestCase):
             importlib.reload(max_length_constraints)
 
 
-@override_settings(ROW_SECURITY=False)
 class InteractiveUserNodeAuthzTests(openIMISGraphQLTestCase):
     """Regression for the roles/districts authZ downgrade, simulating the real
     attack rather than calling resolvers with a mocked info.
@@ -104,9 +103,7 @@ class InteractiveUserNodeAuthzTests(openIMISGraphQLTestCase):
     assignments are exposed several ways: the `roles` list, the `userRoles`
     reverse relation, `userdistrictSet`, and the legacy `roleId` field. An
     authenticated user with no rights must not read any of them by enumerating
-    global IDs. ROW_SECURITY is
-    disabled because otherwise InteractiveUser.get_queryset raises before the
-    field resolver runs.
+    global IDs.
     """
 
     @classmethod

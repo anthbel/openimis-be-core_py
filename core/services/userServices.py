@@ -1,9 +1,12 @@
 import logging
+import time
+from contextlib import suppress
 from gettext import gettext as _
 
 from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.tokens import default_token_generator
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail, BadHeaderError
 from django.template import loader
@@ -11,10 +14,14 @@ from django.utils.http import urlencode
 from core.cache_control import cache_delete, invalidate_user_rights
 from core.apps import CoreConfig
 from core.models.user import User, InteractiveUser, Officer, UserRole, UserManager
+from core.utils import get_original_user
 from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
 )
-from django.contrib.auth import SESSION_KEY, authenticate, login, logout
+from django.contrib.auth import SESSION_KEY, authenticate, login, logout, update_session_auth_hash
+from graphql_jwt.settings import jwt_settings
+from graphql_jwt.shortcuts import get_token
+from graphql_jwt.utils import get_http_authorization
 from rest_framework.exceptions import AuthenticationFailed, ParseError
 from django.db.models import Q
 
@@ -51,6 +58,8 @@ def create_or_update_interactive_user(user_id, data, user_maker, connected):
             validity_to__isnull=True, login_name=data_subset["login_name"]
         ).first()
     if i_user:
+        if "password" in data:
+            i_user.check_password_known_to(get_original_user() or user_maker)
         i_user.save_history()
         [setattr(i_user, k, v) for k, v in data_subset.items()]
         if "password" in data:
@@ -287,6 +296,22 @@ def change_user_password(
     user_to_update.save()
 
 
+def keep_signed_in(request, user):
+    """Renew the session and the token cookie a user's own password change was made with.
+
+    A session or a token cookie that names another user is left as it is.
+    """
+    if getattr(request, "session", {}).get(SESSION_KEY) == str(user.pk):
+        update_session_auth_hash(request, user)
+    token = get_http_authorization(request)
+    if (
+        token is not None
+        and token == request.COOKIES.get(jwt_settings.JWT_COOKIE_NAME)
+        and get_original_user() is None
+    ):
+        request.jwt_token = get_token(user, request)
+
+
 def set_user_password(request, username, token, password):
     user = User.objects.get(username=username)
     if default_token_generator.check_token(user, token):
@@ -294,12 +319,6 @@ def set_user_password(request, username, token, password):
         user.save()
     else:
         raise ValidationError("Invalid Token")
-
-
-def _clear_jwt_cookies(request):
-    if hasattr(request, "COOKIES") and isinstance(request.COOKIES, dict):
-        request.COOKIES.pop("JWT", None)
-        request.COOKIES.pop("JWT-refresh-token", None)
 
 
 def _try_auto_provision(username, password):
@@ -314,8 +333,6 @@ def _try_auto_provision(username, password):
 def user_authentication(request, username, password):
     if not username or not password:
         raise ParseError(_("Missing username or password"))
-
-    _clear_jwt_cookies(request)
 
     user = authenticate(request, username=username, password=password)
     if not user and not User.objects.filter(username__iexact=username).exists():
@@ -337,8 +354,7 @@ def user_authentication(request, username, password):
         )
         login(request, user, backend=backend)
     elif SESSION_KEY in getattr(request, "session", ()):
-        # An open session names the user of a GraphQL request before the token does. Only
-        # staff users get one here, so this one belongs to another user.
+        # Only staff users get a session here, so this one belongs to another user.
         logout(request)
     return user
 
@@ -351,6 +367,37 @@ def check_user_unique_email(user_email):
     return []
 
 
+# Reset mails one account is sent in one clock hour.
+PASSWORD_RESET_MAILS_PER_HOUR = 3
+
+
+def _count_password_reset_mail(user):
+    """Counts a reset mail against the account before it is sent, in the Django cache.
+
+    Returns the key holding the count, or None when the hour's number is used up.
+    A mail that is not sent is taken off the count with `_uncount_password_reset_mail`.
+    """
+    key = f"core.password_reset_mail:{user.pk}:{int(time.time()) // 3600}"
+    cache.add(key, 0, 3600)
+    with suppress(ValueError):  # a cache that keeps nothing holds no count
+        if cache.incr(key) > PASSWORD_RESET_MAILS_PER_HOUR:
+            cache.decr(key)
+            return None
+    return key
+
+
+def _uncount_password_reset_mail(key):
+    with suppress(ValueError):
+        cache.decr(key)
+
+
+def _password_reset_mail_sender():
+    # Django gives DEFAULT_FROM_EMAIL a value of its own: only one the project sets counts.
+    if settings.is_overridden("DEFAULT_FROM_EMAIL") and settings.DEFAULT_FROM_EMAIL:
+        return settings.DEFAULT_FROM_EMAIL
+    return settings.EMAIL_HOST_USER
+
+
 def reset_user_password(request, username):
     user = User.objects.filter(
         Q(username=username) | Q(i_user__email=username),
@@ -361,15 +408,20 @@ def reset_user_password(request, username):
     if not user:
         return None
 
-    user.clear_refresh_tokens()
+    count_key = _count_password_reset_mail(user)
+    if count_key is None:
+        logger.warning("Password reset mail limit reached for user %s", user)
+        return None
 
-    if not user.email:
-        raise ValidationError(
-            f"User {username} cannot reset password because he has no email address"
-        )
-
-    token = default_token_generator.make_token(user)
     try:
+        user.clear_refresh_tokens()
+
+        if not user.email:
+            raise ValidationError(
+                f"User {username} cannot reset password because he has no email address"
+            )
+
+        token = default_token_generator.make_token(user)
         params = urlencode({"token": token})
         reset_url = f"{settings.FRONTEND_URL}/set_password?{params}"
         message = loader.render_to_string(
@@ -382,7 +434,7 @@ def reset_user_password(request, username):
         email_to_send = send_mail(
             subject="[OpenIMIS] Reset Password",
             message=message,
-            from_email=settings.EMAIL_HOST_USER,
+            from_email=_password_reset_mail_sender(),
             recipient_list=[user.email],
             fail_silently=False,
         )
@@ -390,4 +442,8 @@ def reset_user_password(request, username):
         logger.info("Password reset message sent to user %s", user)
         return email_to_send
     except BadHeaderError:
+        _uncount_password_reset_mail(count_key)
         return ValueError("Invalid header found.")
+    except Exception:
+        _uncount_password_reset_mail(count_key)
+        raise

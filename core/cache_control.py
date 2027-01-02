@@ -196,6 +196,14 @@ def cache_set(key, value, timeout=_UNSET, alias="default"):
     return _cache_call("set", False, key, value, timeout=_timeout(timeout), alias=alias) is not False
 
 
+def cache_add(key, value, timeout=_UNSET, alias="default"):
+    """``cache.add``: an entry written since the value was read stays as it is."""
+    if not cache_is_coherent(alias):
+        _memo().setdefault((alias, key), value)
+        return True
+    return _cache_call("add", False, key, value, timeout=_timeout(timeout), alias=alias) is not False
+
+
 def cache_set_many(mapping, timeout=_UNSET, alias="default"):
     """``cache.set_many``; returns False when the backend is unavailable."""
     if not mapping:

@@ -29,6 +29,7 @@ from core.services import (
     create_or_update_officer,
     create_or_update_claim_admin,
     change_user_password,
+    keep_signed_in,
     reset_user_password,
     set_user_password,
     user_authentication,
@@ -90,6 +91,7 @@ from core.gql_queries import (
     ModulePermissionGQLType,
     CustomFilterOptionGQLType,
     MaxLengthConstraintsGQLType,
+    check_node_lookup,
 )
 from core.utils import (  # noqa: 401
     ExtendedConnection,
@@ -892,6 +894,13 @@ class MutationLogGQLType(DjangoObjectType):
         return self.status == MutationLog.SUCCESS
 
     @classmethod
+    def get_node(cls, info, id):
+        # The list query asks for no right: get_queryset decides whose logs the caller reads.
+        if not info.context.user.is_authenticated:
+            raise AuthenticationRequired()
+        return super().get_node(info, id)
+
+    @classmethod
     def get_queryset(cls, queryset, info):
         user = info.context.user
         if user.is_anonymous:
@@ -899,6 +908,19 @@ class MutationLogGQLType(DjangoObjectType):
         if user.is_superuser:
             return queryset
         return queryset.filter(user=user)
+
+
+def own_claim_admin_filter(user):
+    """
+    The claim administrator a user is linked to, or None. tblUsers.ClaimAdminId is
+    not always populated: InteractiveUser.is_claim_admin resolves the link by login
+    name instead, and so does this filter for such a user.
+    """
+    claim_admin_id = getattr(user, "claim_admin_id", None)
+    if claim_admin_id:
+        return Q(id=claim_admin_id)
+    login_name = getattr(user, "username", None)
+    return Q(code__iexact=login_name, has_login=True) if login_name else None
 
 
 class ClaimAdminGQLType(ScopedQuerysetMixin, DjangoObjectType):
@@ -919,6 +941,13 @@ class ClaimAdminGQLType(ScopedQuerysetMixin, DjangoObjectType):
             ),
         }
         connection_class = ExtendedConnection
+
+    @classmethod
+    def get_node(cls, info, id):
+        own = own_claim_admin_filter(info.context.user)
+        if own is None or not ClaimAdmin.objects.filter(own, id=id).exists():
+            check_node_lookup(info, id, CoreConfig.gql_query_claim_administrator_perms)
+        return super().get_node(info, id)
 
 
 class Query(graphene.ObjectType):
@@ -1074,17 +1103,9 @@ class Query(graphene.ObjectType):
             # Without the query right, a user is still allowed to see the claim
             # administrator they are themselves linked to: the frontend relies on
             # that entry to resolve the health facility of the logged-in user.
-            claim_admin_id = getattr(user, "claim_admin_id", None)
-            if claim_admin_id:
-                own_claim_admin = Q(id=claim_admin_id)
-            else:
-                # tblUsers.ClaimAdminId is not always populated: InteractiveUser
-                # .is_claim_admin resolves the link by login name instead, so fall
-                # back to the same lookup rather than denying a genuine claim admin.
-                login_name = getattr(user, "username", None)
-                if not login_name:
-                    raise PermissionDenied(_("unauthorized"))
-                own_claim_admin = Q(code__iexact=login_name, has_login=True)
+            own_claim_admin = own_claim_admin_filter(user)
+            if own_claim_admin is None:
+                raise PermissionDenied(_("unauthorized"))
             return ClaimAdmin.objects.filter(
                 *ClaimAdmin.filter_validity(**kwargs), own_claim_admin
             )
@@ -1205,7 +1226,7 @@ class Query(graphene.ObjectType):
             )
         )
 
-    def resolve_interactive_users(self, info, **kwargs):
+    def resolve_interactiveUsers(self, info, **kwargs):
         if not info.context.user.has_perms(CoreConfig.gql_query_users_perms):
             raise PermissionError("Unauthorized")
         filters = []
@@ -1214,8 +1235,9 @@ class Query(graphene.ObjectType):
         client_mutation_id = kwargs.get("client_mutation_id", None)
         if client_mutation_id:
             wait_for_mutation(client_mutation_id)
+            # Mutations are recorded on the core User, not on its InteractiveUser.
             filters.append(
-                Q(mutations__mutation__client_mutation_id=client_mutation_id)
+                Q(user__mutations__mutation__client_mutation_id=client_mutation_id)
             )
 
         show_history = kwargs.get("show_history", False)
@@ -1959,6 +1981,24 @@ class UpdateUserMutation(OpenIMISMutation):
         pass
 
     @classmethod
+    def mutate_and_get_payload(cls, root, info, **data):
+        payload = super().mutate_and_get_payload(root, info, **data)
+        former = info.context.user
+        if payload.success and str(data.get("uuid")) == str(former.id):
+            user = User.objects.get(id=former.id)
+            if cls._holds_what_was_saved(user, former, data.get("password")):
+                info.context.user = user
+                keep_signed_in(info.context, user)
+        return payload
+
+    @staticmethod
+    def _holds_what_was_saved(user, former, password):
+        """Whether the caller's account holds the password this update gives, or a new name and the former password."""
+        if password:
+            return user.check_password(password)
+        return user.username != former.username and user._u.password == former._u.password
+
+    @classmethod
     def async_mutate(cls, user, **data):
         try:
             if type(user) is AnonymousUser or not user.id:
@@ -2331,6 +2371,8 @@ class ChangePasswordMutation(graphene.relay.ClientIDMutation):
                 old_password=old_password if not username else None,
                 new_password=new_password,
             )
+            if not username:
+                keep_signed_in(info.context, user)
             return ChangePasswordMutation(success=True)
         except Exception as exc:
             logger.exception(exc)

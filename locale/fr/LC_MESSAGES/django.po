@@ -52,3 +52,6 @@ msgstr "Administrateur de schéma"
 
 msgid "Task Triage"
 msgstr "Triage des tâches"
+
+msgid "core.user.account_changed_meanwhile"
+msgstr "Le compte a été modifié entre-temps"

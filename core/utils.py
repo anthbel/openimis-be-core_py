@@ -20,6 +20,7 @@ from password_validator import PasswordValidator
 from zxcvbn import zxcvbn
 import datetime
 from core.cache_control import (
+    cache_add,
     cache_delete,
     cache_delete_many,
     cache_get,
@@ -553,7 +554,7 @@ class CachedManager(models.Manager):
         instance = super().get(*args, **kwargs)
 
         # Cache the instance for future lookups
-        instance.update_cache()
+        instance.update_cache(overwrite=False)
         return instance
 
     def _normalize_value(self, value):
@@ -704,7 +705,7 @@ class CachedManager(models.Manager):
             qs = super().filter(*args, **kwargs)
             if qs.exists():
                 instance = qs.first()
-                instance.update_cache()
+                instance.update_cache(overwrite=False)
             return qs
 
         # Handle in lookup
@@ -715,7 +716,7 @@ class CachedManager(models.Manager):
 
             db_instances = list(db_qs)
             for instance in db_instances:
-                instance.update_cache()
+                instance.update_cache(overwrite=False)
             # Combine cached and DB instances into a single QuerySet
             if cached_qs:
                 all_instances = cached_qs._result_cache + db_instances
@@ -806,7 +807,7 @@ def get_cached_foreign_keys(instances, fk_field_names):
         if missing:
             # one query for every miss, and cache them so the next page is free
             for related in related_model.objects.filter(pk__in=missing):
-                related.update_cache()
+                related.update_cache(overwrite=False)
                 resolved[related.pk] = related
 
         for fk_value, holders in wanted.items():
@@ -1000,19 +1001,22 @@ class CachedModelMixin:
 
         logger.debug("Bulk cached %d instances of %s", len(objs), cls.__name__)
 
-    def update_cache(self):
+    def update_cache(self, overwrite=True):
         """
         Updates the cache for this object after saving.
+
+        With overwrite=False, after reading: an entry saved since the reading stays.
         """
+        store = cache_set if overwrite else cache_add
         if self.USE_CACHE:
             ttl = getattr(settings, "CACHE_OBJECT_TTL", 3600)  # default 1 hour (3600s)
-            cache_set(
+            store(
                 get_cache_key(self.__class__, self.pk),
                 clean_fk(self),
                 timeout=ttl,
             )
             for key in self._alias_cache_keys():
-                cache_set(key, self.pk, timeout=ttl)
+                store(key, self.pk, timeout=ttl)
             logger.debug("Saved and cached instance: %s", self)
 
     def _alias_cache_keys(self):

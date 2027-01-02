@@ -7,8 +7,10 @@ from graphql_jwt.exceptions import JSONWebTokenError
 from graphql_jwt.backends import JSONWebTokenBackend as BaseJSONWebTokenBackend
 from graphql_jwt.shortcuts import get_user_by_token
 from core.apps import CoreConfig
+from core.jwt import key_of
 from core.utils import ImpersonationDenied, handle_impersonation, is_production_mode
 from django.conf import settings
+from django.utils.translation import gettext as _
 from django_ratelimit.core import is_ratelimited
 
 from datetime import date
@@ -71,16 +73,22 @@ class JWTAuthentication(BaseAuthentication):
 class JSONWebTokenBackend(BaseJSONWebTokenBackend):
     """graphql_jwt backend that additionally resolves impersonation.
 
-    Only handle_impersonation is wrapped: authentication itself keeps raising
-    whatever graphql_jwt raises, so requests without the impersonation header
-    behave exactly as they do without this backend.
+    A token answers for a request, never for a password: a sign-in with a user name
+    and a password is left to the backends that check the password.
+
+    Authentication itself keeps raising whatever graphql_jwt raises.
     """
 
     def authenticate(self, request=None, **kwargs):
+        if "password" in kwargs:
+            return None
         user = super().authenticate(request=request, **kwargs)
         if user is None or request is None:
             # No credentials, or a login request that carries no request context.
             return None
+        if key_of(user) != request.checked_user_keys.get(user.username):
+            # the password has changed since the token was checked
+            raise JSONWebTokenError(_("Error decoding signature"))
         try:
             return handle_impersonation(request, user)
         except ImpersonationDenied as exc:
