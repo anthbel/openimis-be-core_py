@@ -73,6 +73,12 @@ class UserViewSet(viewsets.ModelViewSet):
             return [IsAuthenticated()]
         return [check_user_rights(getattr(CoreConfig, right_attr))()]
 
+    def perform_update(self, serializer):
+        from core.services.roleServices import check_account_manageable
+
+        check_account_manageable(self.request.user, user=serializer.instance)
+        serializer.save()
+
     @action(detail=False)
     def current_user(self, request):
         serializer = self.get_serializer(request.user, many=False)

@@ -112,7 +112,11 @@ from core.models import (
     RoleRight,
     ClaimAdmin,
 )
-from core.services.roleServices import check_role_unique_name
+from core.services.roleServices import (
+    check_account_manageable,
+    check_rights_grantable,
+    check_role_unique_name,
+)
 from core.services.userServices import check_user_unique_email
 from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
@@ -1618,6 +1622,7 @@ def update_or_create_role(data, user):
     rights_id = data.pop("rights_id") if "rights_id" in data else None
     if role_uuid:
         role = Role.objects.get(*Role.filter_validity(), uuid=role_uuid)
+        check_rights_grantable(user, rights_id or [], role)
         role.save_history()
         [setattr(role, k, v) for k, v in data.items()]
         role.save()
@@ -1651,6 +1656,7 @@ def update_or_create_role(data, user):
             # no signal: invalidate once the new set is in place
             invalidate_role_rights(role.id)
     else:
+        check_rights_grantable(user, rights_id or [])
         role = Role.objects.create(**data)
         # create role rights for that role if they were passed to mutation
         if rights_id:
@@ -1686,6 +1692,7 @@ def duplicate_role(data, user):
     rights_id = data.pop("rights_id") if "rights_id" in data else None
     # get the current Role object to be duplicated
     role = Role.objects.get(*Role.filter_validity(), uuid=role_uuid)
+    check_rights_grantable(user, rights_id or [], role)
     # copy Role to be dupliacated
     import datetime
 
@@ -1717,7 +1724,7 @@ def duplicate_role(data, user):
                 }
             )
     else:
-        role_rights_currently_assigned = RoleRight.objects.filter(role_id=role.id)
+        role_rights_currently_assigned = RoleRight.objects.filter(*RoleRight.filter_validity(), role_id=role.id)
         [
             RoleRight.objects.create(
                 **{
@@ -2169,6 +2176,12 @@ def update_or_create_user(data, user):
     # other user: only a superuser may hand it out.
     if is_superuser is not None and not user.is_superuser:
         raise PermissionDenied(_("mutation.user_is_superuser_not_grantable"))
+    if user_uuid:
+        target = User.objects.get(id=user_uuid)
+    else:
+        target = User.objects.filter(username=data.get("username")).first()
+    if target:
+        check_account_manageable(user, user=target)
     if user_uuid:
         is_self = uuid.UUID(str(user_uuid)) == uuid.UUID(str(user.id))
         # Self-demotion is guarded on the flag alone. There used to be a second

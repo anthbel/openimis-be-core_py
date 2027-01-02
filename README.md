@@ -53,6 +53,22 @@ user right, or are the caller's own.
 * deleteRole
 * duplicateRole
 
+### Whose account a user changes, and what they give
+These rules hold for `createUser`, `updateUser`, `changePassword`, `createRole`, `updateRole`, `duplicateRole` and the
+`users` REST interface (`core.services.roleServices`).
+
+| Caller | Accounts they change | Roles they give | Rights they add to a role |
+| --- | --- | --- | --- |
+| Superuser | all | all | all |
+| Users and roles update rights | all but superusers and technical accounts | all that are not deleted | those they hold, those another role has |
+| Users update right only | those whose rights they all hold, never a superuser or a technical account | those whose rights they all hold | |
+
+An account keeps the roles, and a role the rights, that it has already. `createUser` changes an existing account only
+for a caller who may update it. A copy of a role gets the rights the role has at that moment. In the administration
+site, technical accounts are managed by superusers.
+
+`python manage.py createsuperuser`, run on the server, creates a superuser when none can sign in.
+
 ## Generic features
 
 ### Calendars
@@ -501,7 +517,8 @@ class BeneficiaryConnectionField(OrderedDjangoFilterConnectionField):
 A module that orders a list itself can call `OrderedDjangoFilterConnectionField.unmasked_order_by(info.context, queryset, order_by)`, or `core.data_masking.reads_masked_field(model, lookup)` for one lookup.
 
 ### Granting Authority to See Masked Data
-If someone wants to grant a role the authority to see masked data, follow these steps:
+If someone wants to grant a role the authority to see masked data, follow these steps. While no role has this permission,
+only a superuser, or a user who holds it, can add it.
 * Go to the openIMIS application.
 * Navigate to `Administration` -> `Roles Management`.
 * Select the role you want to grant the authority to see masked data.

@@ -29,7 +29,18 @@ class TechnicalUserForm(forms.ModelForm):
 
 
 class TechnicalUserAdmin(admin.ModelAdmin):
+    """Technical accounts, which can be superusers: their pages change them for superusers only."""
+
     form = TechnicalUserForm
+
+    def has_add_permission(self, request):
+        return request.user.is_superuser and super().has_add_permission(request)
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser and super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return request.user.is_superuser and super().has_delete_permission(request, obj)
 
     def save_model(self, request, obj, form, change):
         obj.check_password_known_to(request.user)

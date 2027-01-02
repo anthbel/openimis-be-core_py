@@ -14,6 +14,7 @@ from django.utils.http import urlencode
 from core.cache_control import cache_delete, invalidate_user_rights
 from core.apps import CoreConfig
 from core.models.user import User, InteractiveUser, Officer, UserRole, UserManager
+from core.services.roleServices import check_account_manageable, check_roles_grantable
 from core.utils import get_original_user
 from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
@@ -57,6 +58,9 @@ def create_or_update_interactive_user(user_id, data, user_maker, connected):
         i_user = InteractiveUser.objects.filter(
             validity_to__isnull=True, login_name=data_subset["login_name"]
         ).first()
+    if i_user:
+        check_account_manageable(user_maker, i_user=i_user)
+    check_roles_grantable(user_maker, data.get("roles") or [], i_user)
     if i_user:
         if "password" in data:
             i_user.check_password_known_to(get_original_user() or user_maker)
@@ -281,6 +285,7 @@ def change_user_password(
         if not logged_user.has_perms(CoreConfig.gql_mutation_update_users_perms):
             raise AuthenticationFailed("unauthorized")
         user_to_update = User.objects.get(username=username_to_update)
+        check_account_manageable(logged_user, user=user_to_update)
     else:
         user_to_update = logged_user
         old_password_match = old_password and user_to_update.check_password(
