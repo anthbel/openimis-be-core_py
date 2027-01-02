@@ -8,6 +8,7 @@ from django.core.exceptions import ValidationError
 from django.core.mail import send_mail, BadHeaderError
 from django.template import loader
 from django.utils.http import urlencode
+from django_ratelimit.core import is_ratelimited
 from core.cache_control import cache_delete, invalidate_user_rights
 from core.apps import CoreConfig
 from core.models.user import User, InteractiveUser, Officer, UserRole, UserManager
@@ -351,6 +352,31 @@ def check_user_unique_email(user_email):
     return []
 
 
+# Reset mails one account is sent in one period.
+PASSWORD_RESET_MAIL_RATE = "3/h"
+
+
+def _password_reset_mail_allowed(request, user):
+    """Counts this request against the account, and is False once the period's number is passed.
+
+    The count lives in the Django cache django-ratelimit uses.
+    """
+    return not is_ratelimited(
+        request,
+        group="core.password_reset_mail",
+        key=lambda group, request: str(user.pk),
+        rate=PASSWORD_RESET_MAIL_RATE,
+        increment=True,
+    )
+
+
+def _password_reset_mail_sender():
+    # Django gives DEFAULT_FROM_EMAIL a value of its own: only one the project sets counts.
+    if settings.is_overridden("DEFAULT_FROM_EMAIL") and settings.DEFAULT_FROM_EMAIL:
+        return settings.DEFAULT_FROM_EMAIL
+    return settings.EMAIL_HOST_USER
+
+
 def reset_user_password(request, username):
     user = User.objects.filter(
         Q(username=username) | Q(i_user__email=username),
@@ -359,6 +385,10 @@ def reset_user_password(request, username):
     ).first()
     # we don't want to inform is a username was not found
     if not user:
+        return None
+
+    if not _password_reset_mail_allowed(request, user):
+        logger.warning("Password reset mail limit reached for user %s", user)
         return None
 
     user.clear_refresh_tokens()
@@ -382,7 +412,7 @@ def reset_user_password(request, username):
         email_to_send = send_mail(
             subject="[OpenIMIS] Reset Password",
             message=message,
-            from_email=settings.EMAIL_HOST_USER,
+            from_email=_password_reset_mail_sender(),
             recipient_list=[user.email],
             fail_silently=False,
         )
