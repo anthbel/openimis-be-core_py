@@ -3,6 +3,7 @@
 import json
 import re
 import time
+from smtplib import SMTPDataError, SMTPRecipientsRefused
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -391,6 +392,29 @@ class SilentMailServerTest(TestCase):
             for _ in range(3):
                 with self.assertRaises(ConnectionResetError):
                     send_password_reset_mail(self.user.username)
+
+        self.assertEqual(sending.call_count, 3)
+
+    def test_a_mail_the_server_refuses_late_keeps_nobody_else_from_theirs(self):
+        other = account("reset_refused_other")
+        for error in (SMTPRecipientsRefused({self.user.email: (550, b"unknown")}), SMTPDataError(550, b"refused")):
+            with self.subTest(error=type(error)):
+                clear_counts()
+                mail.outbox.clear()
+                with self._server_fails_after(10, error), self.assertRaises(type(error)):
+                    send_password_reset_mail(self.user.username)
+
+                send_password_reset_mail(other.username)
+
+                self.assertEqual([message.to for message in mail.outbox], [[other.email]])
+
+    def test_a_mail_the_server_refuses_counts_for_its_account(self):
+        refusal = SMTPRecipientsRefused({self.user.email: (550, b"unknown")})
+        with self._server_fails_after(10, refusal) as sending:
+            for _ in range(3):
+                with self.assertRaises(SMTPRecipientsRefused):
+                    send_password_reset_mail(self.user.username)
+            send_password_reset_mail(self.user.username)
 
         self.assertEqual(sending.call_count, 3)
 

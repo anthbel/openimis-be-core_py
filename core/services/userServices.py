@@ -2,6 +2,7 @@ import logging
 import time
 from contextlib import suppress
 from gettext import gettext as _
+from smtplib import SMTPDataError, SMTPRecipientsRefused
 
 from django.apps import apps
 from django.conf import settings
@@ -383,6 +384,9 @@ PASSWORD_RESETS_PER_CALLER = "30/5m"
 MAIL_SERVER_SILENCE = 3
 MAIL_SERVER_PAUSE = 180
 _MAIL_SERVER_PAUSED = "core.password_reset_mail:paused"
+# The server answered and refused this mail alone, however long it took: the mails of others go on, and the
+# mail stays counted against its account.
+_MAIL_REFUSED = (SMTPRecipientsRefused, SMTPDataError)
 
 
 def _rate_limit_cache():
@@ -415,7 +419,7 @@ def _count_password_reset_mail(user):
     """Counts a reset mail against the account before it is sent, in the cache of the rate limits.
 
     Returns the key holding the count, or None when the hour's number is used up.
-    A mail that is not sent is taken off the count with `_uncount_password_reset_mail`.
+    A mail that is not sent is taken off the count with `_uncount_password_reset_mail`, unless the server refused it.
     """
     key = f"core.password_reset_mail:{user.pk}:{int(time.time()) // 3600}"
     cache = _rate_limit_cache()
@@ -485,6 +489,8 @@ def reset_user_password(request, username):
                 recipient_list=[user.email],
                 fail_silently=False,
             )
+        except _MAIL_REFUSED:
+            raise
         except Exception:
             if time.monotonic() - started >= MAIL_SERVER_SILENCE:
                 _rate_limit_cache().set(_MAIL_SERVER_PAUSED, 1, MAIL_SERVER_PAUSE)
@@ -493,6 +499,7 @@ def reset_user_password(request, username):
         logger.info("Password reset message sent to user %s", user)
         return email_to_send
     except Exception as exc:
-        _uncount_password_reset_mail(count_key)
+        if not isinstance(exc, _MAIL_REFUSED):
+            _uncount_password_reset_mail(count_key)
         logger.error("Password reset mail not sent to user %s: %s", user, type(exc).__name__)
         raise
