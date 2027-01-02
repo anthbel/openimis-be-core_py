@@ -9,6 +9,7 @@ from django.contrib.auth.tokens import default_token_generator
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail, BadHeaderError
+from django.middleware.csrf import rotate_token
 from django.template import loader
 from django.utils.http import urlencode
 from core.cache_control import cache_delete, invalidate_user_rights
@@ -18,7 +19,7 @@ from core.utils import get_original_user
 from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
 )
-from django.contrib.auth import SESSION_KEY, authenticate, login, logout, update_session_auth_hash
+from django.contrib.auth import SESSION_KEY, authenticate, login, update_session_auth_hash
 from graphql_jwt.settings import jwt_settings
 from graphql_jwt.shortcuts import get_token
 from graphql_jwt.utils import get_http_authorization
@@ -330,6 +331,13 @@ def _try_auto_provision(username, password):
     return None
 
 
+def _drop_former_session(request):
+    """Ends the session the browser comes with, whoever it belongs to, and its CSRF secret."""
+    request.session.flush()
+    if "CSRF_COOKIE" in request.META:
+        rotate_token(request)
+
+
 def user_authentication(request, username, password):
     if not username or not password:
         raise ParseError(_("Missing username or password"))
@@ -342,6 +350,8 @@ def user_authentication(request, username, password):
         logger.debug(f"Authentication failed for username: {username}")
         raise AuthenticationFailed("INCORRECT_CREDENTIALS")
 
+    if hasattr(request, "session"):
+        _drop_former_session(request)
     if getattr(user, "is_staff", False) and hasattr(request, "session"):
         from django.conf import settings
         backend = next(
@@ -353,9 +363,6 @@ def user_authentication(request, username, password):
             settings.AUTHENTICATION_BACKENDS[-1],
         )
         login(request, user, backend=backend)
-    elif SESSION_KEY in getattr(request, "session", ()):
-        # Only staff users get a session here, so this one belongs to another user.
-        logout(request)
     return user
 
 
