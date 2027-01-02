@@ -29,6 +29,7 @@ from core.services import (
     create_or_update_officer,
     create_or_update_claim_admin,
     change_user_password,
+    keep_signed_in,
     reset_user_password,
     set_user_password,
     user_authentication,
@@ -1980,6 +1981,17 @@ class UpdateUserMutation(OpenIMISMutation):
         pass
 
     @classmethod
+    def mutate_and_get_payload(cls, root, info, **data):
+        payload = super().mutate_and_get_payload(root, info, **data)
+        former = info.context.user
+        user = User.objects.get(id=former.id)
+        if user.get_session_auth_hash() != former.get_session_auth_hash():
+            # the caller has changed their own password or user name
+            info.context.user = user
+            keep_signed_in(info.context, user)
+        return payload
+
+    @classmethod
     def async_mutate(cls, user, **data):
         try:
             if type(user) is AnonymousUser or not user.id:
@@ -2352,6 +2364,8 @@ class ChangePasswordMutation(graphene.relay.ClientIDMutation):
                 old_password=old_password if not username else None,
                 new_password=new_password,
             )
+            if not username:
+                keep_signed_in(info.context, user)
             return ChangePasswordMutation(success=True)
         except Exception as exc:
             logger.exception(exc)

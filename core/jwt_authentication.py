@@ -71,12 +71,15 @@ class JWTAuthentication(BaseAuthentication):
 class JSONWebTokenBackend(BaseJSONWebTokenBackend):
     """graphql_jwt backend that additionally resolves impersonation.
 
-    Only handle_impersonation is wrapped: authentication itself keeps raising
-    whatever graphql_jwt raises, so requests without the impersonation header
-    behave exactly as they do without this backend.
+    A token answers for a request, never for a password: a sign-in with a user name
+    and a password is left to the backends that check the password.
+
+    Authentication itself keeps raising whatever graphql_jwt raises.
     """
 
     def authenticate(self, request=None, **kwargs):
+        if "password" in kwargs:
+            return None
         user = super().authenticate(request=request, **kwargs)
         if user is None or request is None:
             # No credentials, or a login request that carries no request context.

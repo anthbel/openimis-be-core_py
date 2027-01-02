@@ -14,10 +14,14 @@ from django.utils.http import urlencode
 from core.cache_control import cache_delete, invalidate_user_rights
 from core.apps import CoreConfig
 from core.models.user import User, InteractiveUser, Officer, UserRole, UserManager
+from core.utils import get_original_user
 from core.validation.obligatoryFieldValidation import (
     validate_payload_for_obligatory_fields,
 )
-from django.contrib.auth import SESSION_KEY, authenticate, login, logout
+from django.contrib.auth import SESSION_KEY, authenticate, login, logout, update_session_auth_hash
+from graphql_jwt.settings import jwt_settings
+from graphql_jwt.shortcuts import get_token
+from graphql_jwt.utils import get_http_authorization
 from rest_framework.exceptions import AuthenticationFailed, ParseError
 from django.db.models import Q
 
@@ -290,6 +294,22 @@ def change_user_password(
     user_to_update.save()
 
 
+def keep_signed_in(request, user):
+    """Renew the session and the token cookie a user's own password change was made with.
+
+    A session or a token cookie that names another user is left as it is.
+    """
+    if getattr(request, "session", {}).get(SESSION_KEY) == str(user.pk):
+        update_session_auth_hash(request, user)
+    token = get_http_authorization(request)
+    if (
+        token is not None
+        and token == request.COOKIES.get(jwt_settings.JWT_COOKIE_NAME)
+        and get_original_user() is None
+    ):
+        request.jwt_token = get_token(user, request)
+
+
 def set_user_password(request, username, token, password):
     user = User.objects.get(username=username)
     if default_token_generator.check_token(user, token):
@@ -297,12 +317,6 @@ def set_user_password(request, username, token, password):
         user.save()
     else:
         raise ValidationError("Invalid Token")
-
-
-def _clear_jwt_cookies(request):
-    if hasattr(request, "COOKIES") and isinstance(request.COOKIES, dict):
-        request.COOKIES.pop("JWT", None)
-        request.COOKIES.pop("JWT-refresh-token", None)
 
 
 def _try_auto_provision(username, password):
@@ -317,8 +331,6 @@ def _try_auto_provision(username, password):
 def user_authentication(request, username, password):
     if not username or not password:
         raise ParseError(_("Missing username or password"))
-
-    _clear_jwt_cookies(request)
 
     user = authenticate(request, username=username, password=password)
     if not user and not User.objects.filter(username__iexact=username).exists():
@@ -340,8 +352,7 @@ def user_authentication(request, username, password):
         )
         login(request, user, backend=backend)
     elif SESSION_KEY in getattr(request, "session", ()):
-        # An open session names the user of a GraphQL request before the token does. Only
-        # staff users get one here, so this one belongs to another user.
+        # Only staff users get a session here, so this one belongs to another user.
         logout(request)
     return user
 

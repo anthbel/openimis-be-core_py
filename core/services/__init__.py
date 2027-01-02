@@ -10,6 +10,7 @@ from core.services.userServices import (
     create_or_update_claim_admin,
     create_or_update_core_user,
     change_user_password,
+    keep_signed_in,
     set_user_password,
     reset_user_password,
     user_authentication,

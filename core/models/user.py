@@ -918,8 +918,18 @@ class User(UUIDModel, OpenIMISHistoryMixin, PermissionsMixin):
             refresh.revoke()
 
     def get_session_auth_hash(self):
+        """A session ends when this value changes: with the password or the user name."""
+        return self._get_session_auth_hash()
+
+    def get_session_auth_fallback_hash(self):
+        for fallback_secret in settings.SECRET_KEY_FALLBACKS:
+            yield self._get_session_auth_hash(secret=fallback_secret)
+
+    def _get_session_auth_hash(self, secret=None):
         key_salt = "core.User.get_session_auth_hash"
-        return salted_hmac(key_salt, self.username).hexdigest()
+        # an officer and a claim administrator have no password
+        value = f"{self.username}{getattr(self._u, 'password', '')}"
+        return salted_hmac(key_salt, value, secret=secret, algorithm="sha256").hexdigest()
 
     def get_health_facility(self):
         if self.claim_admin:
